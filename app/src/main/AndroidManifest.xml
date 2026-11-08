@@ -1,0 +1,196 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Android 11+ 扫描全部已安装应用（微信、支付宝、闲鱼、QQ等）所必需 -->
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+
+    <!-- 创建分身桌面快捷方式 -->
+    <uses-permission android:name="com.android.launcher.permission.INSTALL_SHORTCUT" />
+    <uses-permission android:name="com.android.launcher.permission.UNINSTALL_SHORTCUT" />
+
+    <!-- 多开容器网络与基础环境权限透传 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
+    <application
+        android:name=".SafeMatrixApp"
+        android:allowBackup="true"
+        android:icon="@android:drawable/sym_def_app_icon"
+        android:label="@string/app_name"
+        android:roundIcon="@android:drawable/sym_def_app_icon"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.SafeMatrix"
+        android:usesCleartextTraffic="true"
+        tools:targetApi="35">
+
+        <!-- 主控制台 Activity -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.SafeMatrix">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 分身快捷方式跳板 Activity（支持从系统桌面一键直达任意指定分身实例） -->
+        <activity
+            android:name=".engine.stub.ShortcutProxyActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="com.safematrix.cloner.ACTION_LAUNCH_CLONE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- 多开守护与跨进程管理服务 -->
+        <service
+            android:name=".engine.service.MatrixDaemonService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Multi-instance sandbox process lifecycle and anti-phantom-killer guardian" />
+        </service>
+
+        <!-- ========================================================================= -->
+        <!-- 独立隔离沙盒进程池 (:p0 ~ :p9) 占坑 Activity 与 Provider                   -->
+        <!-- 每个分身实例动态绑定一个独立进程，实现同一 APP 同时运行多个实例且内存完全隔离 -->
+        <!-- ========================================================================= -->
+
+        <activity
+            android:name=".engine.stub.StubActivity$P0"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:process=":p0"
+            android:theme="@style/Theme.SafeMatrix" />
+        <provider
+            android:name=".engine.stub.StubContentProvider$P0"
+            android:authorities="${applicationId}.stub_provider.p0"
+            android:exported="false"
+            android:process=":p0" />
+
+        <activity
+            android:name=".engine.stub.StubActivity$P1"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:process=":p1"
+            android:theme="@style/Theme.SafeMatrix" />
+        <provider
+            android:name=".engine.stub.StubContentProvider$P1"
+            android:authorities="${applicationId}.stub_provider.p1"
+            android:exported="false"
+            android:process=":p1" />
+
+        <activity
+            android:name=".engine.stub.StubActivity$P2"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:process=":p2"
+            android:theme="@style/Theme.SafeMatrix" />
+        <provider
+            android:name=".engine.stub.StubContentProvider$P2"
+            android:authorities="${applicationId}.stub_provider.p2"
+            android:exported="false"
+            android:process=":p2" />
+
+        <activity
+            android:name=".engine.stub.StubActivity$P3"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:process=":p3"
+            android:theme="@style/Theme.SafeMatrix" />
+        <provider
+            android:name=".engine.stub.StubContentProvider$P3"
+            android:authorities="${applicationId}.stub_provider.p3"
+            android:exported="false"
+            android:process=":p3" />
+
+        <activity
+            android:name=".engine.stub.StubActivity$P4"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:process=":p4"
+            android:theme="@style/Theme.SafeMatrix" />
+        <provider
+            android:name=".engine.stub.StubContentProvider$P4"
+            android:authorities="${applicationId}.stub_provider.p4"
+            android:exported="false"
+            android:process=":p4" />
+
+        <activity
+            android:name=".engine.stub.StubActivity$P5"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:process=":p5"
+            android:theme="@style/Theme.SafeMatrix" />
+        <provider
+            android:name=".engine.stub.StubContentProvider$P5"
+            android:authorities="${applicationId}.stub_provider.p5"
+            android:exported="false"
+            android:process=":p5" />
+
+        <activity
+            android:name=".engine.stub.StubActivity$P6"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:process=":p6"
+            android:theme="@style/Theme.SafeMatrix" />
+        <provider
+            android:name=".engine.stub.StubContentProvider$P6"
+            android:authorities="${applicationId}.stub_provider.p6"
+            android:exported="false"
+            android:process=":p6" />
+
+        <activity
+            android:name=".engine.stub.StubActivity$P7"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:process=":p7"
+            android:theme="@style/Theme.SafeMatrix" />
+        <provider
+            android:name=".engine.stub.StubContentProvider$P7"
+            android:authorities="${applicationId}.stub_provider.p7"
+            android:exported="false"
+            android:process=":p7" />
+
+        <activity
+            android:name=".engine.stub.StubActivity$P8"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:process=":p8"
+            android:theme="@style/Theme.SafeMatrix" />
+        <provider
+            android:name=".engine.stub.StubContentProvider$P8"
+            android:authorities="${applicationId}.stub_provider.p8"
+            android:exported="false"
+            android:process=":p8" />
+
+        <activity
+            android:name=".engine.stub.StubActivity$P9"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:process=":p9"
+            android:theme="@style/Theme.SafeMatrix" />
+        <provider
+            android:name=".engine.stub.StubContentProvider$P9"
+            android:authorities="${applicationId}.stub_provider.p9"
+            android:exported="false"
+            android:process=":p9" />
+
+    </application>
+
+</manifest>
