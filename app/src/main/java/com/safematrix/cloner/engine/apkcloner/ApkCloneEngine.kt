@@ -11,10 +11,13 @@ import com.android.apksig.ApkSigner
 import com.safematrix.cloner.model.CloneInstance
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.FilterOutputStream
 import java.io.OutputStream
+import java.security.MessageDigest
+import java.util.Properties
 import java.util.zip.CRC32
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
@@ -22,19 +25,24 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 /**
- * 灵境矩阵 · 独立包名分身编译与安装引擎 (ApkCloneEngine)
+ * 灵境矩阵 · 独立包名分身编译与安装引擎 (ApkCloneEngine v1.4.0)
  *
- * 核心原理（彻底解决多开分身共用同一账号/互相顶号问题）：
+ * 核心原理（彻底解决多开分身共用同一账号/互相顶号，以及提示「手机网络不太顺畅」无法登录问题）：
  * 1. 每个分身实例 (#1, #2, #3...) 拥有全系统唯一的独立包名 `<origPkg>.ljm<index>`。
  * 2. 安装后由 Android Linux 内核分配完全独立的 UID (`u0_aXXX`) 与物理隔离数据目录 `/data/user/0/<origPkg>.ljm<index>`，
  *    使每个分身的 SQLite 数据库、SharedPreferences、MMKV、WebView Cookie 与登录 Token 100% 物理隔离。
- * 3. 每个分身使用 `CloneKeyManager` 派生的独立 RSA-2048 证书进行 V1+V2+V3 签名，
- *    使 Android 8.0~15 系统底层自动为每个分身分配完全独立的硬件 `ANDROID_ID` (SSAID) 与 `MediaDrm` 标识，
- *    彻底杜绝多账号同设备关联与互顶下线。
+ * 3. 自动注入 `ljm_runtime_hook.dex` 运行时环境自愈模块与原版官方签名证书 (`origSigHex` / `origSourceDir`)，
+ *    同时保持 `resources.arsc` 原始资源包名不变，使阿里无线保镖 (`libsgmain.so` / `yw_1222.jpg`)、
+ *    MtopSDK、微信、QQ 等安全校验 100% 正常通过，彻底消除「手机网络不太顺畅」报错。
  */
 object ApkCloneEngine {
 
+    private const val ENGINE_PATCH_VERSION = 104
+    private const val RUNTIME_HOOK_ASSET_NAME = "ljm_runtime_hook.dex"
+    private const val CLONE_CONFIG_ENTRY_NAME = "assets/ljm_clone_config.properties"
+
     private val CLONE_PKG_REGEX = Regex(".*\\.ljm\\d+$")
+    private val DEX_NAME_REGEX = Regex("^classes(\\d*)\\.dex$")
 
     /**
      * 根据原始包名与分身序号计算该分身的独立包名
@@ -51,11 +59,11 @@ object ApkCloneEngine {
     }
 
     /**
-     * 检查指定分身的独立隔离包是否已安装到手机系统
+     * 检查指定分身的独立隔离包是否已安装到手机系统，且已包含最新 v1.4.0 网络与登录修复补丁
      */
     fun isCloneInstalled(context: Context, instance: CloneInstance): Boolean {
         val clonePkg = getClonePackageName(instance.packageName, instance.instanceIndex)
-        return isPackageInstalled(context, clonePkg)
+        return isPackageInstalledAndUpToDate(context, clonePkg)
     }
 
     fun isPackageInstalled(context: Context, pkgName: String): Boolean {
@@ -84,6 +92,33 @@ object ApkCloneEngine {
     }
 
     /**
+     * 检查已安装的分身包是否已包含最新的运行时签名自愈引擎（若为旧版分身则自动触发无缝覆盖升级）
+     */
+    private fun isPackageInstalledAndUpToDate(context: Context, clonePkg: String): Boolean {
+        val pm = context.packageManager
+        return try {
+            val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(clonePkg, PackageManager.ApplicationInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(clonePkg, 0)
+            }
+            val apkPath = appInfo.sourceDir ?: return false
+            val apkFile = File(apkPath)
+            if (!apkFile.exists()) return false
+            ZipFile(apkFile).use { zip ->
+                val configEntry = zip.getEntry(CLONE_CONFIG_ENTRY_NAME) ?: return false
+                val props = Properties()
+                zip.getInputStream(configEntry).use { props.load(it) }
+                val ver = props.getProperty("engineVersion", "0").toIntOrNull() ?: 0
+                ver >= ENGINE_PATCH_VERSION
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
      * 直接启动已安装的独立分身包（绝不启动原版宿主应用，彻底保证账号隔离）
      */
     fun launchInstalledClone(context: Context, instance: CloneInstance): Result<String> {
@@ -104,7 +139,6 @@ object ApkCloneEngine {
                     }
                 }
             } ?: run {
-                // 若该应用未声明 CATEGORY_LAUNCHER，则查找第一个导出的 Activity
                 val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     pm.getPackageInfo(
                         clonePkg,
@@ -164,21 +198,25 @@ object ApkCloneEngine {
             }
 
             val outDir = File(context.cacheDir, "clones_apk").apply { mkdirs() }
-            val unsignedApkFile = File(outDir, "${clonePkg}_unsigned.apk")
-            val signedApkFile = File(outDir, "${clonePkg}.apk")
+            // 清理旧版本引擎生成的缓存 APK
+            File(outDir, "${clonePkg}.apk").delete()
+            val unsignedApkFile = File(outDir, "${clonePkg}_v${ENGINE_PATCH_VERSION}_unsigned.apk")
+            val signedApkFile = File(outDir, "${clonePkg}_v${ENGINE_PATCH_VERSION}.apk")
 
-            // 如果之前已生成过且非空，直接复用以加快速度
+            // 如果当前引擎版本已生成过且非空，直接复用以加快速度
             if (signedApkFile.exists() && signedApkFile.length() > 1024 * 100) {
                 return Result.success(signedApkFile)
             }
 
-            onProgress?.invoke("正在解析「${instance.appName}」组件结构与独立存储清单...")
+            onProgress?.invoke("正在解析「${instance.appName}」组件结构与官方签名特征...")
 
             val origResources = try {
                 pm.getResourcesForApplication(appInfo)
             } catch (_: Throwable) {
                 null
             }
+
+            val origSigHex = extractOriginalSignaturesHex(pm, origPkg)
 
             // 收集 base.apk 以及所有 split APKs（如 split_config.arm64_v8a.apk）
             val sourceApks = mutableListOf(baseApkFile)
@@ -192,14 +230,18 @@ object ApkCloneEngine {
             if (unsignedApkFile.exists()) unsignedApkFile.delete()
             if (signedApkFile.exists()) signedApkFile.delete()
 
-            // 1. 生成重写包名、组件、权限与资源的未签名 APK
+            // 1. 生成重写包名、组件、权限并注入运行时登录修复引擎的未签名 APK
             buildPatchedUnsignedApk(
+                context = context,
                 sourceApks = sourceApks,
+                baseApkPath = baseApkFile.absolutePath,
                 unsignedOutFile = unsignedApkFile,
                 origPkg = origPkg,
                 newPkg = clonePkg,
                 cloneLabel = instance.customLabel,
                 cloneSuffix = cloneSuffix,
+                instanceIndex = instance.instanceIndex,
+                origSigHex = origSigHex,
                 origResources = origResources,
                 onProgress = onProgress
             )
@@ -233,6 +275,52 @@ object ApkCloneEngine {
             Result.success(signedApkFile)
         } catch (t: Throwable) {
             Result.failure(t)
+        }
+    }
+
+    /**
+     * 提取宿主原版 APK 的真实官方签名证书（Hex 编码），供分身运行时安全网关校验使用
+     */
+    @Suppress("DEPRECATION")
+    private fun extractOriginalSignaturesHex(pm: PackageManager, origPkg: String): String {
+        val hexSet = LinkedHashSet<String>()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val flags = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+                val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(origPkg, PackageManager.PackageInfoFlags.of(flags.toLong()))
+                } else {
+                    pm.getPackageInfo(origPkg, flags)
+                }
+                pkgInfo.signingInfo?.let { si ->
+                    si.apkContentsSigners?.forEach { sig ->
+                        hexSet.add(sig.toCharsString())
+                    }
+                    si.signingCertificateHistory?.forEach { sig ->
+                        hexSet.add(sig.toCharsString())
+                    }
+                }
+                pkgInfo.signatures?.forEach { sig ->
+                    hexSet.add(sig.toCharsString())
+                }
+            } else {
+                val pkgInfo = pm.getPackageInfo(origPkg, PackageManager.GET_SIGNATURES)
+                pkgInfo.signatures?.forEach { sig ->
+                    hexSet.add(sig.toCharsString())
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return hexSet.joinToString(",")
+    }
+
+    private fun generateVirtualAndroidId(origPkg: String, instanceIndex: Int): String {
+        return try {
+            val md = MessageDigest.getInstance("SHA-256")
+            val digest = md.digest("LJM_ANDROID_ID_${origPkg}_#${instanceIndex}".toByteArray(Charsets.UTF_8))
+            digest.take(8).joinToString("") { "%02x".format(it) }
+        } catch (_: Throwable) {
+            "8a9b0c1d2e3f40%02d".format(instanceIndex % 100)
         }
     }
 
@@ -296,17 +384,23 @@ object ApkCloneEngine {
     }
 
     private fun buildPatchedUnsignedApk(
+        context: Context,
         sourceApks: List<File>,
+        baseApkPath: String,
         unsignedOutFile: File,
         origPkg: String,
         newPkg: String,
         cloneLabel: String,
         cloneSuffix: String,
+        instanceIndex: Int,
+        origSigHex: String,
         origResources: android.content.res.Resources?,
         onProgress: ((String) -> Unit)?
     ) {
         val writtenEntries = HashSet<String>()
         val buffer = ByteArray(64 * 1024)
+        var maxDexIndex = 0
+        var manifestPatchResult: AxmlManifestPatcher.ManifestPatchResult? = null
 
         FileOutputStream(unsignedOutFile).use { fos ->
             val countingOut = CountingOutputStream(BufferedOutputStream(fos, 128 * 1024))
@@ -320,14 +414,29 @@ object ApkCloneEngine {
                         val entries = zip.entries()
                         while (entries.hasMoreElements()) {
                             val entry = entries.nextElement()
-                            val name = entry.name
+                            var name = entry.name
 
-                            // 跳过原 APK 签名块文件
-                            if (isSignatureMetadataEntry(name)) continue
+                            // 跳过原 APK 签名块文件与旧配置
+                            if (isSignatureMetadataEntry(name) || name == CLONE_CONFIG_ENTRY_NAME) {
+                                continue
+                            }
 
                             // Split APK 中的 AndroidManifest.xml 和 resources.arsc 不覆盖 base.apk
                             if (!isBaseApk && (name == "AndroidManifest.xml" || name == "resources.arsc")) {
                                 continue
+                            }
+
+                            // 处理主包与 Split APK 中的 classes*.dex 连续编号
+                            val dexMatch = DEX_NAME_REGEX.matchEntire(name)
+                            if (dexMatch != null) {
+                                if (isBaseApk) {
+                                    val idxStr = dexMatch.groupValues[1]
+                                    val idx = if (idxStr.isEmpty()) 1 else (idxStr.toIntOrNull() ?: 1)
+                                    if (idx > maxDexIndex) maxDexIndex = idx
+                                } else {
+                                    maxDexIndex += 1
+                                    name = if (maxDexIndex == 1) "classes.dex" else "classes${maxDexIndex}.dex"
+                                }
                             }
 
                             if (!writtenEntries.add(name)) {
@@ -336,9 +445,9 @@ object ApkCloneEngine {
 
                             when (name) {
                                 "AndroidManifest.xml" -> {
-                                    onProgress?.invoke("正在重写独立包名清单 ($newPkg)...")
+                                    onProgress?.invoke("正在重写独立包名清单与启动桥接 ($newPkg)...")
                                     val rawManifest = zip.getInputStream(entry).use { it.readBytes() }
-                                    val patchedManifest = AxmlManifestPatcher.patchManifest(
+                                    val patchRes = AxmlManifestPatcher.patchManifest(
                                         rawAxml = rawManifest,
                                         expectedOrigPkg = origPkg,
                                         newPkg = newPkg,
@@ -346,27 +455,25 @@ object ApkCloneEngine {
                                         cloneSuffix = cloneSuffix,
                                         origResources = origResources
                                     )
+                                    manifestPatchResult = patchRes
                                     val newEntry = ZipEntry(name).apply {
                                         method = ZipEntry.DEFLATED
                                     }
                                     zos.putNextEntry(newEntry)
-                                    zos.write(patchedManifest)
+                                    zos.write(patchRes.manifestBytes)
                                     zos.closeEntry()
                                 }
 
                                 "resources.arsc" -> {
-                                    onProgress?.invoke("正在同步独立资源表并执行 4 字节对齐...")
+                                    // 保持原版 resources.arsc 内部包名不变，确保阿里无线保镖 (libsgmain.so)
+                                    // 通过 getIdentifier("yw_1222", "drawable", origPkg) 100% 正常读取加密密钥图片！
+                                    onProgress?.invoke("正在对齐原生资源表 (4 字节对齐)...")
                                     val rawArsc = zip.getInputStream(entry).use { it.readBytes() }
-                                    val patchedArsc = ArscPackagePatcher.patchArscPackageName(
-                                        rawArsc = rawArsc,
-                                        origPkg = origPkg,
-                                        newPkg = newPkg
-                                    )
                                     writeAlignedStoredEntry(
                                         zos = zos,
                                         countingOut = countingOut,
                                         entryName = name,
-                                        data = patchedArsc,
+                                        data = rawArsc,
                                         alignment = 4
                                     )
                                 }
@@ -387,6 +494,55 @@ object ApkCloneEngine {
                             }
                         }
                     }
+                }
+
+                // 注入运行时签名与网络自愈引擎 DEX (classes<N+1>.dex)
+                onProgress?.invoke("正在注入登录网络通信自愈引擎...")
+                val hookDexBytes = context.assets.open(RUNTIME_HOOK_ASSET_NAME).use { it.readBytes() }
+                val hookDexIndex = maxDexIndex + 1
+                val hookDexEntryName = if (hookDexIndex == 1) "classes.dex" else "classes${hookDexIndex}.dex"
+                if (writtenEntries.add(hookDexEntryName)) {
+                    val dexEntry = ZipEntry(hookDexEntryName).apply {
+                        method = ZipEntry.DEFLATED
+                    }
+                    zos.putNextEntry(dexEntry)
+                    zos.write(hookDexBytes)
+                    zos.closeEntry()
+                }
+
+                // 写入当前分身运行时配置文件 assets/ljm_clone_config.properties
+                val detectedOrigPkg = manifestPatchResult?.detectedOrigPkg?.ifBlank { origPkg } ?: origPkg
+                val origFactory = manifestPatchResult?.origAppComponentFactory.orEmpty()
+                val authMapStr = manifestPatchResult?.authorityMap
+                    ?.entries
+                    ?.joinToString("||") { "${it.key}=${it.value}" }
+                    .orEmpty()
+
+                val configProps = Properties().apply {
+                    setProperty("engineVersion", ENGINE_PATCH_VERSION.toString())
+                    setProperty("origPkg", detectedOrigPkg)
+                    setProperty("clonePkg", newPkg)
+                    setProperty("cloneSuffix", cloneSuffix)
+                    setProperty("cloneIndex", instanceIndex.toString())
+                    setProperty("origSigHex", origSigHex)
+                    setProperty("origSourceDir", baseApkPath)
+                    setProperty("origAppComponentFactory", origFactory)
+                    setProperty("virtualAndroidId", generateVirtualAndroidId(detectedOrigPkg, instanceIndex))
+                    setProperty("authorityMap", authMapStr)
+                }
+
+                val configBytes = ByteArrayOutputStream().use { bos ->
+                    configProps.store(bos, "LingJingMatrix Runtime Config")
+                    bos.toByteArray()
+                }
+
+                if (writtenEntries.add(CLONE_CONFIG_ENTRY_NAME)) {
+                    val cfgEntry = ZipEntry(CLONE_CONFIG_ENTRY_NAME).apply {
+                        method = ZipEntry.DEFLATED
+                    }
+                    zos.putNextEntry(cfgEntry)
+                    zos.write(configBytes)
+                    zos.closeEntry()
                 }
             }
         }

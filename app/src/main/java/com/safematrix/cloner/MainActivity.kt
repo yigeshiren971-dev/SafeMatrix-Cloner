@@ -241,8 +241,11 @@ fun LingJingMainScreen() {
         scope.launch {
             if (forceRebuild) {
                 val clonePkg = ApkCloneEngine.getClonePackageName(clone.packageName, clone.instanceIndex)
-                File(context.cacheDir, "clones_apk/${clonePkg}.apk").delete()
-                File(context.cacheDir, "clones_apk/${clonePkg}_unsigned.apk").delete()
+                File(context.cacheDir, "clones_apk").listFiles()?.forEach { f ->
+                    if (f.name.startsWith(clonePkg)) {
+                        f.delete()
+                    }
+                }
             }
             buildingCloneTarget = clone
             buildingProgressMsg = "正在为「${clone.customLabel}」构建独立账号隔离空间..."
@@ -298,7 +301,7 @@ fun LingJingMainScreen() {
                 ).show()
             }
         } else {
-            buildAndActivateClone(clone, forceRebuild = false)
+            buildAndActivateClone(clone, forceRebuild = true)
         }
     }
 
@@ -375,7 +378,7 @@ fun LingJingMainScreen() {
                                     shape = RoundedCornerShape(6.dp)
                                 ) {
                                     Text(
-                                        text = "v1.3.0",
+                                        text = "v1.4.0",
                                         color = Color(0xFF10B981),
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
@@ -772,6 +775,12 @@ fun CloneGridCard(
     val isCloneInstalled = remember(clone.id, installStateTick) {
         ApkCloneEngine.isCloneInstalled(context, clone)
     }
+    val isLegacyInstalled = remember(clone.id, installStateTick, isCloneInstalled) {
+        !isCloneInstalled && ApkCloneEngine.isPackageInstalled(
+            context,
+            ApkCloneEngine.getClonePackageName(clone.packageName, clone.instanceIndex)
+        )
+    }
 
     Card(
         modifier = Modifier
@@ -879,7 +888,11 @@ fun CloneGridCard(
                         )
                         Spacer(modifier = Modifier.width(3.dp))
                         Text(
-                            text = if (isCloneInstalled) "独立账号就绪" else "待安装激活",
+                            text = when {
+                                isCloneInstalled -> "独立账号就绪"
+                                isLegacyInstalled -> "待升级修复网络"
+                                else -> "待安装激活"
+                            },
                             fontSize = 10.sp,
                             color = if (isCloneInstalled) Color(0xFF34D399) else Color(0xFF38BDF8)
                         )
@@ -887,7 +900,11 @@ fun CloneGridCard(
                 }
 
                 Text(
-                    text = if (isCloneInstalled) "点击启动 >" else "点击激活 >",
+                    text = when {
+                        isCloneInstalled -> "点击启动 >"
+                        isLegacyInstalled -> "点击升级 >"
+                        else -> "点击激活 >"
+                    },
                     fontSize = 11.sp,
                     color = if (isCloneInstalled) Color(0xFF10B981) else Color(0xFF38BDF8),
                     fontWeight = FontWeight.SemiBold

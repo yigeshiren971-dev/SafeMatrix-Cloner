@@ -9,6 +9,7 @@ final class CloneWebViewStore: NSObject, ObservableObject, WKNavigationDelegate,
     @Published var estimatedProgress: Double = 0.0
     @Published var canGoBack: Bool = false
     @Published var canGoForward: Bool = false
+    @Published var isDesktopMode: Bool = false
 
     let clone: CloneInstance
     let webView: WKWebView
@@ -20,14 +21,25 @@ final class CloneWebViewStore: NSObject, ObservableObject, WKNavigationDelegate,
         self.webView = WKWebView(frame: .zero, configuration: config)
         super.init()
 
-        self.webView.customUserAgent = IdentityIsolationEngine.userAgent(for: clone)
+        self.webView.customUserAgent = IdentityIsolationEngine.userAgent(for: clone, desktopMode: false)
         self.webView.navigationDelegate = self
         self.webView.uiDelegate = self
         self.webView.allowsBackForwardNavigationGestures = true
         self.webView.scrollView.contentInsetAdjustmentBehavior = .automatic
 
         setupObservers()
-        loadInitialURL()
+
+        let netFixKey = "ljm_v140_netfix_\(clone.id.uuidString)"
+        if !UserDefaults.standard.bool(forKey: netFixKey) {
+            UserDefaults.standard.set(true, forKey: netFixKey)
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                await IdentityIsolationEngine.repairNetworkSession(for: clone, webView: nil)
+                self.loadInitialURL()
+            }
+        } else {
+            loadInitialURL()
+        }
     }
 
     private func setupObservers() {
@@ -77,6 +89,22 @@ final class CloneWebViewStore: NSObject, ObservableObject, WKNavigationDelegate,
 
     func goForward() {
         if webView.canGoForward { webView.goForward() }
+    }
+
+    func toggleDesktopMode() {
+        isDesktopMode.toggle()
+        webView.customUserAgent = IdentityIsolationEngine.userAgent(for: clone, desktopMode: isDesktopMode)
+        if isDesktopMode && clone.sourceBundleId == "com.taobao.idlefish" {
+            loadURLString("https://www.goofish.com")
+        } else if !isDesktopMode && clone.sourceBundleId == "com.taobao.idlefish" {
+            loadURLString("https://h5.m.goofish.com")
+        } else {
+            webView.reloadFromOrigin()
+        }
+    }
+
+    func repairNetwork() async {
+        await IdentityIsolationEngine.repairNetworkSession(for: clone, webView: webView)
     }
 
     // Handle target="_blank" links inside the same isolated container
@@ -273,6 +301,22 @@ struct IsolatedWorkspaceView: View {
 
             // Quick Actions Menu
             Menu {
+                Button {
+                    Task {
+                        await activeStore.repairNetwork()
+                        showToast("已修复分身网络令牌并重新连接")
+                    }
+                } label: {
+                    Label("修复网络异常 (刷新令牌)", systemImage: "wifi.exclamationmark")
+                }
+
+                Button {
+                    activeStore.toggleDesktopMode()
+                    showToast(activeStore.isDesktopMode ? "已切换为桌面网页模式" : "已切换为移动触屏模式")
+                } label: {
+                    Label(activeStore.isDesktopMode ? "切换为移动触屏模式" : "切换为桌面网页模式", systemImage: "desktopcomputer")
+                }
+
                 Button {
                     addressInput = activeStore.currentURLString.isEmpty ? activeClone.workspaceURL : activeStore.currentURLString
                     showAddressEditor = true

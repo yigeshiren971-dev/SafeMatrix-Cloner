@@ -13,11 +13,24 @@ import java.nio.ByteOrder
  *    赋予每个分身独立的 Linux UID 与 `/data/user/0/<clonePkg>` 物理隔离存储目录。
  * 2. 自动将所有相对类名（如 `.MainActivity`、`App`）展开为完整原始类名（`com.taobao.idlefish.MainActivity`），
  *    确保原 APK 的 DEX 字节码与 Native SO 库 JNI 100% 免改无缝运行。
- * 3. 自动重写 `<provider android:authorities>`（含 `@string/...` 引用解析）、自定义 `<permission>`、
- *    `android:sharedUserId`、`android:process` 与 `android:taskAffinity`，彻底消除安装冲突与同栈串号。
- * 4. 将 `<application>` 与主入口 `<activity>` 的 `android:label` 直接固化为分身专属名称（如 `闲鱼 #1`）。
+ * 3. 自动注入 `LjmAppComponentFactory` 启动拦截器，在分身进程启动第一时间完成官方签名注入与包名环境自愈，
+ *    彻底解决阿里系（闲鱼/淘宝/支付宝）、腾讯系（微信/QQ）等分身登录提示「手机网络不太顺畅」问题。
+ * 4. 自动重写 `<provider android:authorities>`（含 `@string/...` 引用解析）并记录双向映射表。
  */
 object AxmlManifestPatcher {
+
+    data class ManifestPatchResult(
+        val manifestBytes: ByteArray,
+        val detectedOrigPkg: String,
+        val origAppComponentFactory: String,
+        val authorityMap: Map<String, String>
+    )
+
+    private const val LJM_COMPONENT_FACTORY =
+        "com.safematrix.cloner.runtime.LjmAppComponentFactory"
+
+    private const val ANDROID_NAMESPACE_URI =
+        "http://schemas.android.com/apk/res/android"
 
     private const val RES_XML_TYPE = 0x0003
     private const val RES_STRING_POOL_TYPE = 0x0001
@@ -44,6 +57,7 @@ object AxmlManifestPatcher {
     private const val ATTR_TEST_ONLY = 0x01010272
     private const val ATTR_BACKUP_AGENT = 0x0101027f
     private const val ATTR_EXTRACT_NATIVE_LIBS = 0x010104ea
+    private const val ATTR_USES_CLEARTEXT_TRAFFIC = 0x010104ec
     private const val ATTR_APP_COMPONENT_FACTORY = 0x0101057a
     private const val ATTR_IS_SPLIT_REQUIRED = 0x01010591
 
@@ -80,10 +94,10 @@ object AxmlManifestPatcher {
         cloneLabel: String,
         cloneSuffix: String,
         origResources: Resources? = null
-    ): ByteArray {
+    ): ManifestPatchResult {
         val buf = ByteBuffer.wrap(rawAxml).order(ByteOrder.LITTLE_ENDIAN)
         if (rawAxml.size < 8 || (buf.getShort(0).toInt() and 0xFFFF) != RES_XML_TYPE) {
-            return rawAxml
+            return ManifestPatchResult(rawAxml, expectedOrigPkg, "", emptyMap())
         }
 
         val headerSize = buf.getShort(2).toInt() and 0xFFFF
@@ -92,7 +106,8 @@ object AxmlManifestPatcher {
         var stringPoolOffset = -1
         var stringPoolSize = 0
         val strings = mutableListOf<String>()
-        var origStringCount = 0
+        var resourceMapOffset = -1
+        var resourceMapSize = 0
         var resourceMap = IntArray(0)
 
         // 1. 定位并解析 StringPool 与 ResourceMap
@@ -109,10 +124,11 @@ object AxmlManifestPatcher {
                         stringPoolOffset = offset
                         stringPoolSize = chunkSize
                         strings.addAll(parseStringPool(buf, offset, chunkSize))
-                        origStringCount = strings.size
                     }
                 }
                 RES_XML_RESOURCE_MAP_TYPE -> {
+                    resourceMapOffset = offset
+                    resourceMapSize = chunkSize
                     val count = (chunkSize - chunkHeaderSize) / 4
                     resourceMap = IntArray(count) { i ->
                         buf.getInt(offset + chunkHeaderSize + i * 4)
@@ -122,7 +138,9 @@ object AxmlManifestPatcher {
             offset += chunkSize
         }
 
-        if (stringPoolOffset == -1) return rawAxml
+        if (stringPoolOffset == -1) {
+            return ManifestPatchResult(rawAxml, expectedOrigPkg, "", emptyMap())
+        }
 
         val appendedStringIndexMap = HashMap<String, Int>()
         fun getOrAppendStringIndex(value: String): Int {
@@ -146,6 +164,7 @@ object AxmlManifestPatcher {
         val definedPermissions = HashSet<String>()
         var currentActivityLabelAttrOffset = -1
         val launcherActivityLabelOffsets = HashSet<Int>()
+        var androidNsIdx = strings.indexOf(ANDROID_NAMESPACE_URI)
 
         offset = stringPoolOffset + stringPoolSize
         while (offset + 8 <= totalSize) {
@@ -175,6 +194,10 @@ object AxmlManifestPatcher {
                     val data = buf.getInt(aOff + 16)
                     val strVal = if (dataType == TYPE_STRING) getStringSafe(data) else getStringSafe(buf.getInt(aOff + 8))
 
+                    if (androidNsIdx == -1 && attrResId != 0 && nsIdx >= 0) {
+                        androidNsIdx = nsIdx
+                    }
+
                     if (tagName == "manifest" && nsIdx == -1 && attrName == "package" && strVal.isNotBlank()) {
                         detectedOrigPkg = strVal
                     } else if (tagName in PERMISSION_DEF_TAGS && (attrResId == ATTR_NAME || attrName == "name")) {
@@ -198,8 +221,14 @@ object AxmlManifestPatcher {
             offset += chunkSize
         }
 
-        // 3. 第二遍扫描：原地修改所有相关属性
+        // 3. 第二遍扫描：原地修改所有相关属性，并检查 <application> 是否已包含 appComponentFactory
         var providerCounter = 0
+        var origAppComponentFactory = ""
+        val authorityMap = LinkedHashMap<String, String>()
+        var applicationChunkOffset = -1
+        var applicationHasComponentFactory = false
+        var applicationFactoryInsertIndex = 0
+
         offset = stringPoolOffset + stringPoolSize
         while (offset + 8 <= totalSize) {
             val chunkType = buf.getShort(offset).toInt() and 0xFFFF
@@ -212,6 +241,11 @@ object AxmlManifestPatcher {
                 val attrSize = (buf.getShort(offset + 26).toInt() and 0xFFFF).coerceAtLeast(20)
                 val attrCount = (buf.getShort(offset + 28).toInt() and 0xFFFF)
                 val attrBase = offset + 16 + attrStart
+
+                if (tagName == "application") {
+                    applicationChunkOffset = offset
+                    applicationFactoryInsertIndex = attrCount
+                }
 
                 var isVendingSplitsRequiredMeta = false
                 var metaValueAttrOffset = -1
@@ -231,6 +265,16 @@ object AxmlManifestPatcher {
                         dataType == TYPE_STRING -> getStringSafe(data)
                         rawValIdx >= 0 -> getStringSafe(rawValIdx)
                         else -> ""
+                    }
+
+                    if (tagName == "application") {
+                        if (attrResId == ATTR_APP_COMPONENT_FACTORY || attrName == "appComponentFactory") {
+                            applicationHasComponentFactory = true
+                        } else if (applicationFactoryInsertIndex == attrCount &&
+                            (attrResId == 0 || attrResId > ATTR_APP_COMPONENT_FACTORY)
+                        ) {
+                            applicationFactoryInsertIndex = i
+                        }
                     }
 
                     fun setAttrString(newValue: String) {
@@ -296,8 +340,9 @@ object AxmlManifestPatcher {
                                 }
                                 attrResId == ATTR_APP_COMPONENT_FACTORY || attrName == "appComponentFactory" -> {
                                     if (strVal.isNotBlank()) {
-                                        setAttrString(expandClassName(strVal, detectedOrigPkg))
+                                        origAppComponentFactory = expandClassName(strVal, detectedOrigPkg)
                                     }
+                                    setAttrString(LJM_COMPONENT_FACTORY)
                                 }
                                 attrResId == ATTR_BACKUP_AGENT || attrName == "backupAgent" -> {
                                     if (strVal.isNotBlank()) {
@@ -341,6 +386,11 @@ object AxmlManifestPatcher {
                                         setAttrBoolean(true)
                                     }
                                 }
+                                attrResId == ATTR_USES_CLEARTEXT_TRAFFIC || attrName == "usesCleartextTraffic" -> {
+                                    if (tagName == "application") {
+                                        setAttrBoolean(true)
+                                    }
+                                }
                                 attrResId == ATTR_TEST_ONLY || attrName == "testOnly" -> {
                                     if (tagName == "application") {
                                         setAttrBoolean(false)
@@ -367,11 +417,13 @@ object AxmlManifestPatcher {
                                             .map { seg -> seg.trim() }
                                             .filter { it.isNotEmpty() }
                                             .joinToString(";") { seg ->
-                                                if (seg.contains(detectedOrigPkg)) {
+                                                val mapped = if (seg.contains(detectedOrigPkg)) {
                                                     seg.replace(detectedOrigPkg, newPkg)
                                                 } else {
                                                     "$seg.$cloneSuffix"
                                                 }
+                                                authorityMap[seg] = mapped
+                                                mapped
                                             }
                                     } else {
                                         "$newPkg.provider.${++providerCounter}.$cloneSuffix"
@@ -404,29 +456,108 @@ object AxmlManifestPatcher {
             offset += chunkSize
         }
 
-        // 4. 序列化新的 UTF-16LE StringPool 并组装完整 AXML
+        // 4. 如果 <application> 原先没有 android:appComponentFactory 属性，则动态注入该属性
+        val needInjectComponentFactory =
+            (applicationChunkOffset != -1 && !applicationHasComponentFactory && resourceMapOffset != -1)
+        var injectedAttrBytes: ByteArray? = null
+        var updatedResourceMap = resourceMap
+
+        if (needInjectComponentFactory) {
+            if (androidNsIdx == -1) {
+                androidNsIdx = getOrAppendStringIndex(ANDROID_NAMESPACE_URI)
+            }
+            var factoryNameIdx = resourceMap.indexOf(ATTR_APP_COMPONENT_FACTORY)
+            if (factoryNameIdx == -1) {
+                factoryNameIdx = getOrAppendStringIndex("appComponentFactory")
+                val expandedMap = IntArray(factoryNameIdx + 1)
+                System.arraycopy(resourceMap, 0, expandedMap, 0, resourceMap.size)
+                expandedMap[factoryNameIdx] = ATTR_APP_COMPONENT_FACTORY
+                updatedResourceMap = expandedMap
+            }
+            val factoryValIdx = getOrAppendStringIndex(LJM_COMPONENT_FACTORY)
+            val attrBuf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+            attrBuf.putInt(androidNsIdx)
+            attrBuf.putInt(factoryNameIdx)
+            attrBuf.putInt(factoryValIdx)
+            attrBuf.putShort(8.toShort())
+            attrBuf.put(0.toByte())
+            attrBuf.put(TYPE_STRING.toByte())
+            attrBuf.putInt(factoryValIdx)
+            injectedAttrBytes = attrBuf.array()
+        }
+
+        // 5. 序列化新的 UTF-16LE StringPool 并组装完整 AXML
         val newStringPoolBytes = buildUtf16StringPoolChunk(strings)
-        val afterStringPoolOffset = stringPoolOffset + stringPoolSize
-        val remainingBytesLen = totalSize - afterStringPoolOffset
-        val newTotalSize = stringPoolOffset + newStringPoolBytes.size + remainingBytesLen
+        val outStream = ByteArrayOutputStream(rawAxml.size + 4096)
 
-        val out = ByteArray(newTotalSize)
-        // 复制 AXML 头部（0 until stringPoolOffset）
-        System.arraycopy(rawAxml, 0, out, 0, stringPoolOffset)
+        // 写入 AXML 头部（0 until stringPoolOffset）
+        outStream.write(rawAxml, 0, stringPoolOffset)
         // 写入新的 StringPool
-        System.arraycopy(newStringPoolBytes, 0, out, stringPoolOffset, newStringPoolBytes.size)
-        // 复制 StringPool 之后的所有块（ResourceMap + XML 节点）
-        System.arraycopy(
-            rawAxml,
-            afterStringPoolOffset,
-            out,
-            stringPoolOffset + newStringPoolBytes.size,
-            remainingBytesLen
-        )
+        outStream.write(newStringPoolBytes)
 
-        // 更新 AXML 总长度
-        ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).putInt(4, newTotalSize)
-        return out
+        // 按块写入 StringPool 之后的所有块
+        var chunkCursor = stringPoolOffset + stringPoolSize
+        while (chunkCursor + 8 <= totalSize) {
+            val cSize = buf.getInt(chunkCursor + 4)
+            if (cSize <= 0 || chunkCursor + cSize > totalSize) {
+                outStream.write(rawAxml, chunkCursor, totalSize - chunkCursor)
+                break
+            }
+
+            when {
+                chunkCursor == resourceMapOffset && updatedResourceMap.size != resourceMap.size -> {
+                    val newResMapChunkSize = 8 + updatedResourceMap.size * 4
+                    val rmBuf = ByteBuffer.allocate(newResMapChunkSize).order(ByteOrder.LITTLE_ENDIAN)
+                    rmBuf.putShort(RES_XML_RESOURCE_MAP_TYPE.toShort())
+                    rmBuf.putShort(8.toShort())
+                    rmBuf.putInt(newResMapChunkSize)
+                    for (resId in updatedResourceMap) {
+                        rmBuf.putInt(resId)
+                    }
+                    outStream.write(rmBuf.array())
+                }
+
+                chunkCursor == applicationChunkOffset && needInjectComponentFactory && injectedAttrBytes != null -> {
+                    val attrStart = (buf.getShort(chunkCursor + 24).toInt() and 0xFFFF)
+                    val attrSize = (buf.getShort(chunkCursor + 26).toInt() and 0xFFFF).coerceAtLeast(20)
+                    val attrCount = (buf.getShort(chunkCursor + 28).toInt() and 0xFFFF)
+                    val newChunkSize = cSize + 20
+                    val appChunk = ByteArray(newChunkSize)
+                    val splitOffsetInChunk = 16 + attrStart + applicationFactoryInsertIndex * attrSize
+
+                    System.arraycopy(rawAxml, chunkCursor, appChunk, 0, splitOffsetInChunk)
+                    System.arraycopy(injectedAttrBytes, 0, appChunk, splitOffsetInChunk, 20)
+                    System.arraycopy(
+                        rawAxml,
+                        chunkCursor + splitOffsetInChunk,
+                        appChunk,
+                        splitOffsetInChunk + 20,
+                        cSize - splitOffsetInChunk
+                    )
+
+                    val appBuf = ByteBuffer.wrap(appChunk).order(ByteOrder.LITTLE_ENDIAN)
+                    appBuf.putInt(4, newChunkSize)
+                    appBuf.putShort(28, (attrCount + 1).toShort())
+                    outStream.write(appChunk)
+                }
+
+                else -> {
+                    outStream.write(rawAxml, chunkCursor, cSize)
+                }
+            }
+
+            chunkCursor += cSize
+        }
+
+        val outBytes = outStream.toByteArray()
+        ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN).putInt(4, outBytes.size)
+
+        return ManifestPatchResult(
+            manifestBytes = outBytes,
+            detectedOrigPkg = detectedOrigPkg,
+            origAppComponentFactory = origAppComponentFactory,
+            authorityMap = authorityMap
+        )
     }
 
     private fun expandClassName(name: String, origPkg: String): String {
@@ -482,10 +613,8 @@ object AxmlManifestPatcher {
             }
 
             if (isUtf8) {
-                // 跳过 UTF-16 字符数（1或2字节）
                 val b0 = buf.get(pos).toInt() and 0xFF
                 pos += if ((b0 and 0x80) != 0) 2 else 1
-                // 读取 UTF-8 字节数（1或2字节）
                 val l0 = buf.get(pos).toInt() and 0xFF
                 val utf8ByteLen: Int
                 if ((l0 and 0x80) != 0) {
@@ -549,12 +678,10 @@ object AxmlManifestPatcher {
             }
             val utf16Bytes = str.toByteArray(Charsets.UTF_16LE)
             dataOut.write(utf16Bytes)
-            // 末尾 2 字节 '\0'
             dataOut.write(0)
             dataOut.write(0)
         }
 
-        // 4 字节对齐填充
         while (dataOut.size() % 4 != 0) {
             dataOut.write(0)
         }
@@ -569,10 +696,10 @@ object AxmlManifestPatcher {
         chunkBuf.putShort(headerSize.toShort())
         chunkBuf.putInt(totalChunkSize)
         chunkBuf.putInt(stringCount)
-        chunkBuf.putInt(0) // styleCount = 0
-        chunkBuf.putInt(0) // flags = 0 (UTF-16LE)
+        chunkBuf.putInt(0)
+        chunkBuf.putInt(0)
         chunkBuf.putInt(stringsStart)
-        chunkBuf.putInt(0) // stylesStart = 0
+        chunkBuf.putInt(0)
 
         for (off in offsets) {
             chunkBuf.putInt(off)

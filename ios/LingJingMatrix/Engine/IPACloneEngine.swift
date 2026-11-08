@@ -108,11 +108,24 @@ enum IPACloneEngine {
             "sourceBundleId": origBundleId,
             "clonedBundleId": clonedBundleId,
             "isolatedScheme": isolatedScheme,
+            "virtualVendorId": UUID().uuidString,
+            "engineVersion": "1.4.0",
             "createdAt": ISO8601DateFormatter().string(from: Date())
         ]
         if let profileData = try? JSONSerialization.data(withJSONObject: profileDict, options: [.prettyPrinted]) {
             let profileURL = appBundleURL.appendingPathComponent("ljm_clone_profile.json")
             try? profileData.write(to: profileURL, options: .atomic)
+        }
+
+        // 5b. Inject runtime BundleID & IDFV self-healing dylib so SecurityGuard / Mtop SDKs pass bundle checks
+        if let hookDylibURL = Bundle.main.url(forResource: "libLjmIosHook", withExtension: "dylib") {
+            let destDylibURL = appBundleURL.appendingPathComponent("libLjmIosHook.dylib")
+            try? fm.removeItem(at: destDylibURL)
+            try? fm.copyItem(at: hookDylibURL, to: destDylibURL)
+            if let execName = plistDict["CFBundleExecutable"] as? String {
+                let execURL = appBundleURL.appendingPathComponent(execName)
+                injectWeakDylibLoadCommand(intoMachOAt: execURL, dylibInstallName: "@executable_path/libLjmIosHook.dylib")
+            }
         }
 
         // 6. Repackage into standalone .ipa
@@ -124,5 +137,64 @@ enum IPACloneEngine {
 
         let meta = IPAMetadata(bundleId: origBundleId, displayName: origName, version: origVersion)
         return (meta, clonedBundleId, isolatedScheme, safeFileName)
+    }
+
+    /// Injects an `LC_LOAD_WEAK_DYLIB` load command into a 64-bit Mach-O binary header if spare header padding is available.
+    private static func injectWeakDylibLoadCommand(intoMachOAt executableURL: URL, dylibInstallName: String) {
+        guard var data = try? Data(contentsOf: executableURL), data.count > 64 else { return }
+
+        let magic = readUInt32LE(data, offset: 0)
+        // MH_MAGIC_64 = 0xFEEDFACF
+        guard magic == 0xFEEDFACF else { return }
+
+        let ncmds = readUInt32LE(data, offset: 16)
+        let sizeofcmds = readUInt32LE(data, offset: 20)
+        let headerSize = 32
+        let insertOffset = headerSize + Int(sizeofcmds)
+
+        let nameBytes = Array(dylibInstallName.utf8) + [0]
+        let rawCmdSize = 24 + nameBytes.count
+        let alignedCmdSize = (rawCmdSize + 7) & ~7
+
+        guard insertOffset + alignedCmdSize < data.count else { return }
+
+        // Verify the padding area immediately after existing load commands is all zero
+        for i in 0..<alignedCmdSize {
+            if data[insertOffset + i] != 0 {
+                return
+            }
+        }
+
+        var cmdBuf = Data(count: alignedCmdSize)
+        // LC_LOAD_WEAK_DYLIB = 0x80000018
+        writeUInt32LE(&cmdBuf, offset: 0, value: 0x80000018)
+        writeUInt32LE(&cmdBuf, offset: 4, value: UInt32(alignedCmdSize))
+        writeUInt32LE(&cmdBuf, offset: 8, value: 24)          // name offset
+        writeUInt32LE(&cmdBuf, offset: 12, value: 2)          // timestamp
+        writeUInt32LE(&cmdBuf, offset: 16, value: 0x00010000) // current_version 1.0.0
+        writeUInt32LE(&cmdBuf, offset: 20, value: 0x00010000) // compatibility_version 1.0.0
+        for (idx, b) in nameBytes.enumerated() {
+            cmdBuf[24 + idx] = b
+        }
+
+        data.replaceSubrange(insertOffset..<(insertOffset + alignedCmdSize), with: cmdBuf)
+        writeUInt32LE(&data, offset: 16, value: ncmds + 1)
+        writeUInt32LE(&data, offset: 20, value: sizeofcmds + UInt32(alignedCmdSize))
+
+        try? data.write(to: executableURL, options: .atomic)
+    }
+
+    private static func readUInt32LE(_ data: Data, offset: Int) -> UInt32 {
+        return UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func writeUInt32LE(_ data: inout Data, offset: Int, value: UInt32) {
+        data[offset]     = UInt8(value & 0xFF)
+        data[offset + 1] = UInt8((value >> 8) & 0xFF)
+        data[offset + 2] = UInt8((value >> 16) & 0xFF)
+        data[offset + 3] = UInt8((value >> 24) & 0xFF)
     }
 }

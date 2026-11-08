@@ -5,7 +5,7 @@ PROJECT_DIR="/Users/wang/Google开发An"
 IOS_DIR="$PROJECT_DIR/ios/LingJingMatrix"
 BUILD_DIR="/tmp/ljm_ios_ipa_build"
 APP_BUNDLE="$BUILD_DIR/Payload/LingJingMatrix.app"
-IPA_OUTPUT="$PROJECT_DIR/灵境矩阵_iOS_v1.3.0.ipa"
+IPA_OUTPUT="$PROJECT_DIR/灵境矩阵_iOS_v1.4.0.ipa"
 
 echo "=== [1/5] 准备 iOS 构建工作目录 ==="
 rm -rf "$BUILD_DIR"
@@ -46,6 +46,27 @@ echo "=== [3/5] 重写 Mach-O LC_BUILD_VERSION 与 iOS 动态库符号路径 ===
 
 chmod 755 "$APP_BUNDLE/LingJingMatrix"
 
+echo "=== [3.5/5] 编译 iOS 分身运行时自愈引擎 (libLjmIosHook.dylib) ==="
+/usr/bin/clang -O2 -dynamiclib -fobjc-arc \
+    -target arm64-apple-ios17.0-macabi \
+    -isysroot "$SDK_PATH" \
+    -F "$SDK_PATH/System/iOSSupport/System/Library/Frameworks" \
+    -I "$SDK_PATH/System/iOSSupport/usr/include" \
+    -framework Foundation \
+    -install_name "@executable_path/libLjmIosHook.dylib" \
+    "$IOS_DIR/RuntimeHook/LjmIosRuntimeHook.m" \
+    -o "$APP_BUNDLE/libLjmIosHook.dylib"
+
+/usr/bin/vtool -set-build-version ios 15.0 18.0 -replace \
+    -output "$APP_BUNDLE/libLjmIosHook.dylib" "$APP_BUNDLE/libLjmIosHook.dylib"
+
+/usr/bin/install_name_tool \
+    -change "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" \
+    -change "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" "/System/Library/Frameworks/Foundation.framework/Foundation" \
+    "$APP_BUNDLE/libLjmIosHook.dylib"
+
+chmod 755 "$APP_BUNDLE/libLjmIosHook.dylib"
+
 echo "=== [4/5] 封装 iOS Info.plist、应用图标与 Ad-Hoc 签名 ==="
 cat > "$APP_BUNDLE/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -67,9 +88,9 @@ cat > "$APP_BUNDLE/Info.plist" << 'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.3.0</string>
+	<string>1.4.0</string>
 	<key>CFBundleVersion</key>
-	<string>103</string>
+	<string>104</string>
 	<key>DTPlatformName</key>
 	<string>iphoneos</string>
 	<key>LSRequiresIPhoneOS</key>
