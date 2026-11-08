@@ -44,16 +44,30 @@ fi
 echo "使用 Android SDK: $SDK_DIR"
 echo "sdk.dir=$SDK_DIR" > "$PROJECT_DIR/local.properties"
 
-echo "=== [3/4] 开始编译打包 APK (assembleDebug) ==="
+echo "=== [3/5] 编译分身运行时双视图伪装与自愈引擎 (ljm_runtime_hook.dex) ==="
+mkdir -p /tmp/ljm_hook_classes
+"$JAVA_HOME/bin/javac" --release 11 \
+    -cp "$SDK_DIR/platforms/android-35/android.jar" \
+    -d /tmp/ljm_hook_classes \
+    "$PROJECT_DIR/runtime-hook-src/com/safematrix/cloner/runtime/CloneRuntimeBootstrap.java"
+"$JAVA_HOME/bin/java" -cp "$SDK_DIR/build-tools/35.0.0/lib/d8.jar" \
+    com.android.tools.r8.D8 \
+    --min-api 26 \
+    --lib "$SDK_DIR/platforms/android-35/android.jar" \
+    --output /tmp/ljm_hook_classes \
+    /tmp/ljm_hook_classes/com/safematrix/cloner/runtime/*.class
+cp -f /tmp/ljm_hook_classes/classes.dex "$PROJECT_DIR/app/src/main/assets/ljm_runtime_hook.dex"
+
+echo "=== [4/5] 开始编译打包 APK (assembleDebug) ==="
 "$GRADLE_BIN" assembleDebug --no-daemon --stacktrace
 
 APK_SOURCE="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
-APK_TARGET="$PROJECT_DIR/灵境矩阵_v1.5.0.apk"
+APK_TARGET="$PROJECT_DIR/灵境矩阵_v1.6.0.apk"
 
 if [ -f "$APK_SOURCE" ]; then
     cp -f "$APK_SOURCE" "$APK_TARGET"
-    rm -f "$PROJECT_DIR/灵境多开_安全矩阵_v1.0.0.apk" "$PROJECT_DIR/灵境矩阵_v1.1.0.apk" "$PROJECT_DIR/灵境矩阵_v1.2.0.apk" "$PROJECT_DIR/灵境矩阵_v1.3.0.apk" "$PROJECT_DIR/灵境矩阵_v1.4.0.apk"
-    echo "=== [4/4] APK 打包成功！ ==="
+    rm -f "$PROJECT_DIR/灵境多开_安全矩阵_v1.0.0.apk" "$PROJECT_DIR/灵境矩阵_v1.1.0.apk" "$PROJECT_DIR/灵境矩阵_v1.2.0.apk" "$PROJECT_DIR/灵境矩阵_v1.3.0.apk" "$PROJECT_DIR/灵境矩阵_v1.4.0.apk" "$PROJECT_DIR/灵境矩阵_v1.5.0.apk"
+    echo "=== [5/5] APK 打包成功！ ==="
     ls -lh "$APK_TARGET"
 else
     echo "未找到输出 APK 文件，请检查构建日志。"

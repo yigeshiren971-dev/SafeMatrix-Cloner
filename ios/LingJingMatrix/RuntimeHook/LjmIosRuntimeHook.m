@@ -6,12 +6,39 @@ static NSString *sCloneBundleId = nil;
 static NSUUID *sVirtualVendorUUID = nil;
 
 static NSUUID *(*sOrigIdentifierForVendorIMP)(id, SEL) = NULL;
+static NSString *(*sOrigBundleIdentifierIMP)(id, SEL) = NULL;
+static id (*sOrigObjectForInfoKeyIMP)(id, SEL, NSString *) = NULL;
+static NSDictionary *(*sOrigInfoDictionaryIMP)(id, SEL) = NULL;
 
 static NSUUID *ljm_hooked_identifierForVendor(id self, SEL _cmd) {
     if (sVirtualVendorUUID != nil) {
         return sVirtualVendorUUID;
     }
     return sOrigIdentifierForVendorIMP ? sOrigIdentifierForVendorIMP(self, _cmd) : nil;
+}
+
+static NSString *ljm_hooked_bundleIdentifier(id self, SEL _cmd) {
+    if (self == [NSBundle mainBundle] && sOrigBundleId != nil && sOrigBundleId.length > 0) {
+        return sOrigBundleId;
+    }
+    return sOrigBundleIdentifierIMP ? sOrigBundleIdentifierIMP(self, _cmd) : nil;
+}
+
+static id ljm_hooked_objectForInfoDictionaryKey(id self, SEL _cmd, NSString *key) {
+    if (self == [NSBundle mainBundle] && sOrigBundleId != nil && [key isEqualToString:@"CFBundleIdentifier"]) {
+        return sOrigBundleId;
+    }
+    return sOrigObjectForInfoKeyIMP ? sOrigObjectForInfoKeyIMP(self, _cmd, key) : nil;
+}
+
+static NSDictionary *ljm_hooked_infoDictionary(id self, SEL _cmd) {
+    NSDictionary *orig = sOrigInfoDictionaryIMP ? sOrigInfoDictionaryIMP(self, _cmd) : nil;
+    if (self == [NSBundle mainBundle] && sOrigBundleId != nil && [orig isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *copy = [orig mutableCopy];
+        copy[@"CFBundleIdentifier"] = sOrigBundleId;
+        return [copy copy];
+    }
+    return orig;
 }
 
 static void ljm_heal_ios_sandbox_directories(void) {
@@ -33,17 +60,17 @@ static void ljm_heal_ios_sandbox_directories(void) {
         }
     }
 
-    NSString *marker = [home stringByAppendingPathComponent:@"Documents/.ljm_v105_healed"];
+    NSString *marker = [home stringByAppendingPathComponent:@"Documents/.ljm_v106_healed"];
     if (![fm fileExistsAtPath:marker]) {
         NSString *cachesDir = [home stringByAppendingPathComponent:@"Library/Caches"];
         NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:cachesDir error:nil];
         for (NSString *item in items) {
             NSString *lower = [item lowercaseString];
-            if ([lower containsString:@"safemode"] || [lower containsString:@"crash"]) {
+            if ([lower containsString:@"safemode"] || [lower containsString:@"crash"] || [lower containsString:@"avmp"] || [lower containsString:@"sg_"]) {
                 [fm removeItemAtPath:[cachesDir stringByAppendingPathComponent:item] error:nil];
             }
         }
-        [@"105" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"106" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
 }
 
@@ -70,6 +97,25 @@ static void ljm_ios_runtime_hook_init(void) {
                 if ([vendorStr isKindOfClass:[NSString class]] && vendorStr.length > 0) {
                     sVirtualVendorUUID = [[NSUUID alloc] initWithUUIDString:vendorStr];
                 }
+            }
+        }
+
+        Class nsBundleCls = [NSBundle class];
+        if (nsBundleCls != Nil && sOrigBundleId != nil) {
+            Method mBid = class_getInstanceMethod(nsBundleCls, @selector(bundleIdentifier));
+            if (mBid != NULL) {
+                sOrigBundleIdentifierIMP = (NSString *(*)(id, SEL))method_getImplementation(mBid);
+                method_setImplementation(mBid, (IMP)ljm_hooked_bundleIdentifier);
+            }
+            Method mObjKey = class_getInstanceMethod(nsBundleCls, @selector(objectForInfoDictionaryKey:));
+            if (mObjKey != NULL) {
+                sOrigObjectForInfoKeyIMP = (id (*)(id, SEL, NSString *))method_getImplementation(mObjKey);
+                method_setImplementation(mObjKey, (IMP)ljm_hooked_objectForInfoDictionaryKey);
+            }
+            Method mInfoDict = class_getInstanceMethod(nsBundleCls, @selector(infoDictionary));
+            if (mInfoDict != NULL) {
+                sOrigInfoDictionaryIMP = (NSDictionary *(*)(id, SEL))method_getImplementation(mInfoDict);
+                method_setImplementation(mInfoDict, (IMP)ljm_hooked_infoDictionary);
             }
         }
 

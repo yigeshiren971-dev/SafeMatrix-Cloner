@@ -7,3 +7,5 @@
 -dontwarn android.app.**
 -dontwarn android.content.pm.**
 -dontwarn android.os.**
+-dontwarn com.android.apksig.**
+-keep class com.android.apksig.** { *; }

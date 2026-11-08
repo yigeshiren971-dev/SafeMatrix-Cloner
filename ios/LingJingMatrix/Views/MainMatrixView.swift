@@ -178,7 +178,7 @@ struct MainMatrixView: View {
 
             Spacer()
 
-            Text("v1.5.0")
+            Text("v1.6.0")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(Color(hex: "#00E5FF"))
                 .padding(.horizontal, 10)

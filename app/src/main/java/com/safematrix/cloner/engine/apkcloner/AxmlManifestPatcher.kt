@@ -23,7 +23,8 @@ object AxmlManifestPatcher {
         val manifestBytes: ByteArray,
         val detectedOrigPkg: String,
         val origAppComponentFactory: String,
-        val authorityMap: Map<String, String>
+        val authorityMap: Map<String, String>,
+        val permissionMap: Map<String, String> = emptyMap()
     )
 
     private const val LJM_COMPONENT_FACTORY =
@@ -225,6 +226,7 @@ object AxmlManifestPatcher {
         var providerCounter = 0
         var origAppComponentFactory = ""
         val authorityMap = LinkedHashMap<String, String>()
+        val permissionMap = LinkedHashMap<String, String>()
         var applicationChunkOffset = -1
         var applicationHasComponentFactory = false
         var applicationFactoryInsertIndex = 0
@@ -312,7 +314,9 @@ object AxmlManifestPatcher {
                         // 自定义权限声明重写（防 INSTALL_FAILED_DUPLICATE_PERMISSION）
                         tagName in PERMISSION_DEF_TAGS -> {
                             if ((attrResId == ATTR_NAME || attrName == "name") && strVal.isNotBlank()) {
-                                setAttrString(rewritePermissionName(strVal, detectedOrigPkg, newPkg, cloneSuffix))
+                                val mappedPerm = rewritePermissionName(strVal, detectedOrigPkg, newPkg, cloneSuffix)
+                                permissionMap[strVal] = mappedPerm
+                                setAttrString(mappedPerm)
                             }
                         }
 
@@ -320,7 +324,9 @@ object AxmlManifestPatcher {
                         tagName in PERMISSION_USE_TAGS -> {
                             if ((attrResId == ATTR_NAME || attrName == "name") && strVal.isNotBlank()) {
                                 if (strVal in definedPermissions || strVal.startsWith("$detectedOrigPkg.")) {
-                                    setAttrString(rewritePermissionName(strVal, detectedOrigPkg, newPkg, cloneSuffix))
+                                    val mappedPerm = rewritePermissionName(strVal, detectedOrigPkg, newPkg, cloneSuffix)
+                                    permissionMap[strVal] = mappedPerm
+                                    setAttrString(mappedPerm)
                                 }
                             }
                         }
@@ -373,7 +379,9 @@ object AxmlManifestPatcher {
                                     if (strVal.isNotBlank() &&
                                         (strVal in definedPermissions || strVal.startsWith("$detectedOrigPkg."))
                                     ) {
-                                        setAttrString(rewritePermissionName(strVal, detectedOrigPkg, newPkg, cloneSuffix))
+                                        val mappedPerm = rewritePermissionName(strVal, detectedOrigPkg, newPkg, cloneSuffix)
+                                        permissionMap[strVal] = mappedPerm
+                                        setAttrString(mappedPerm)
                                     }
                                 }
                                 attrResId == ATTR_LABEL || attrName == "label" -> {
@@ -562,7 +570,8 @@ object AxmlManifestPatcher {
             manifestBytes = outBytes,
             detectedOrigPkg = detectedOrigPkg,
             origAppComponentFactory = origAppComponentFactory,
-            authorityMap = authorityMap
+            authorityMap = authorityMap,
+            permissionMap = permissionMap
         )
     }
 

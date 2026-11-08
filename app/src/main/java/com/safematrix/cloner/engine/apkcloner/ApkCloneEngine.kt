@@ -8,6 +8,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.android.apksig.ApkSigner
+import com.android.apksig.ApkVerifier
 import com.safematrix.cloner.model.CloneInstance
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -36,7 +37,7 @@ import java.util.zip.ZipOutputStream
  */
 object ApkCloneEngine {
 
-    private const val ENGINE_PATCH_VERSION = 105
+    private const val ENGINE_PATCH_VERSION = 106
     private const val RUNTIME_HOOK_ASSET_NAME = "ljm_runtime_hook.dex"
     private const val CLONE_CONFIG_ENTRY_NAME = "assets/ljm_clone_config.properties"
 
@@ -201,6 +202,8 @@ object ApkCloneEngine {
             File(outDir, "${clonePkg}.apk").delete()
             File(outDir, "${clonePkg}_v104.apk").delete()
             File(outDir, "${clonePkg}_v104_unsigned.apk").delete()
+            File(outDir, "${clonePkg}_v105.apk").delete()
+            File(outDir, "${clonePkg}_v105_unsigned.apk").delete()
             val unsignedApkFile = File(outDir, "${clonePkg}_v${ENGINE_PATCH_VERSION}_unsigned.apk")
             val signedApkFile = File(outDir, "${clonePkg}_v${ENGINE_PATCH_VERSION}.apk")
 
@@ -217,7 +220,7 @@ object ApkCloneEngine {
                 null
             }
 
-            val origSigHex = extractOriginalSignaturesHex(pm, origPkg)
+            val origSigHex = extractOriginalSignaturesHex(pm, origPkg, baseApkFile)
 
             // 收集 base.apk 以及所有 split APKs（如 split_config.arm64_v8a.apk）
             val sourceApks = mutableListOf(baseApkFile)
@@ -262,15 +265,31 @@ object ApkCloneEngine {
                 listOf(creds.certificate)
             ).build()
 
-            ApkSigner.Builder(listOf(signerConfig))
-                .setInputApk(unsignedApkFile)
-                .setOutputApk(signedApkFile)
-                .setMinSdkVersion(26)
-                .setV1SigningEnabled(true)
-                .setV2SigningEnabled(true)
-                .setV3SigningEnabled(true)
-                .build()
-                .sign()
+            try {
+                // 使用 V2 + V3 签名并保留 base.apk 原有的 META-INF/*.RSA 官方证书文件，
+                // 使 Native 安全库 (如 libsgmain.so) 直接从 APK ZIP 中读取 META-INF/*.RSA 时 100% 拿到官方原版证书！
+                ApkSigner.Builder(listOf(signerConfig))
+                    .setInputApk(unsignedApkFile)
+                    .setOutputApk(signedApkFile)
+                    .setMinSdkVersion(26)
+                    .setV1SigningEnabled(false)
+                    .setV2SigningEnabled(true)
+                    .setV3SigningEnabled(true)
+                    .setOtherSignersSignaturesPreserved(true)
+                    .build()
+                    .sign()
+            } catch (_: Throwable) {
+                if (signedApkFile.exists()) signedApkFile.delete()
+                ApkSigner.Builder(listOf(signerConfig))
+                    .setInputApk(unsignedApkFile)
+                    .setOutputApk(signedApkFile)
+                    .setMinSdkVersion(26)
+                    .setV1SigningEnabled(true)
+                    .setV2SigningEnabled(true)
+                    .setV3SigningEnabled(true)
+                    .build()
+                    .sign()
+            }
 
             unsignedApkFile.delete()
             Result.success(signedApkFile)
@@ -283,11 +302,15 @@ object ApkCloneEngine {
      * 提取宿主原版 APK 的真实官方签名证书（Hex 编码），供分身运行时安全网关校验使用
      */
     @Suppress("DEPRECATION")
-    private fun extractOriginalSignaturesHex(pm: PackageManager, origPkg: String): String {
+    private fun extractOriginalSignaturesHex(
+        pm: PackageManager,
+        origPkg: String,
+        baseApkFile: File
+    ): String {
         val hexSet = LinkedHashSet<String>()
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val flags = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                val flags = PackageManager.GET_SIGNING_CERTIFICATES
                 val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     pm.getPackageInfo(origPkg, PackageManager.PackageInfoFlags.of(flags.toLong()))
                 } else {
@@ -295,22 +318,45 @@ object ApkCloneEngine {
                 }
                 pkgInfo.signingInfo?.let { si ->
                     si.apkContentsSigners?.forEach { sig ->
-                        hexSet.add(sig.toCharsString())
+                        val hex = sig.toCharsString()
+                        if (!hex.isNullOrBlank()) hexSet.add(hex)
                     }
                     si.signingCertificateHistory?.forEach { sig ->
-                        hexSet.add(sig.toCharsString())
+                        val hex = sig.toCharsString()
+                        if (!hex.isNullOrBlank()) hexSet.add(hex)
                     }
                 }
-                pkgInfo.signatures?.forEach { sig ->
-                    hexSet.add(sig.toCharsString())
-                }
+            } catch (_: Throwable) {
+            }
+        }
+        try {
+            val flags = PackageManager.GET_SIGNATURES
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(origPkg, PackageManager.PackageInfoFlags.of(flags.toLong()))
             } else {
-                val pkgInfo = pm.getPackageInfo(origPkg, PackageManager.GET_SIGNATURES)
-                pkgInfo.signatures?.forEach { sig ->
-                    hexSet.add(sig.toCharsString())
-                }
+                pm.getPackageInfo(origPkg, flags)
+            }
+            pkgInfo.signatures?.forEach { sig ->
+                val hex = sig.toCharsString()
+                if (!hex.isNullOrBlank()) hexSet.add(hex)
             }
         } catch (_: Throwable) {
+        }
+        if (hexSet.isEmpty() && baseApkFile.exists()) {
+            try {
+                val verifyResult = ApkVerifier.Builder(baseApkFile).build().verify()
+                verifyResult.signerCertificates?.forEach { cert ->
+                    val encoded = cert.encoded
+                    if (encoded != null && encoded.isNotEmpty()) {
+                        val sb = StringBuilder(encoded.size * 2)
+                        for (b in encoded) {
+                            sb.append("%02x".format(b))
+                        }
+                        hexSet.add(sb.toString())
+                    }
+                }
+            } catch (_: Throwable) {
+            }
         }
         return hexSet.joinToString(",")
     }
@@ -417,9 +463,14 @@ object ApkCloneEngine {
                             val entry = entries.nextElement()
                             var name = entry.name
 
-                            // 跳过原 APK 签名块文件与旧配置
-                            if (isSignatureMetadataEntry(name) || name == CLONE_CONFIG_ENTRY_NAME) {
+                            // 跳过旧配置文件；对于 Split APK 跳过其 META-INF 签名块，但保留 base.apk 的官方 META-INF/*.RSA 证书供 Native 校验
+                            if (name == CLONE_CONFIG_ENTRY_NAME) {
                                 continue
+                            }
+                            if (isSignatureMetadataEntry(name)) {
+                                if (!isBaseApk || name.uppercase().startsWith("META-INF/STAMP-CERT")) {
+                                    continue
+                                }
                             }
 
                             // Split APK 中的 AndroidManifest.xml 和 resources.arsc 不覆盖 base.apk
@@ -466,20 +517,15 @@ object ApkCloneEngine {
                                 }
 
                                 "resources.arsc" -> {
-                                    // 同步更新 resources.arsc 内部包名为分身包名 newPkg，使其与 Context.getPackageName()
-                                    // 及 AndroidManifest.xml 100% 一致，同时确保 getIdentifier("yw_1222", "drawable", pkg) 精准命中！
-                                    onProgress?.invoke("正在同步原生资源表并执行 4 字节对齐...")
+                                    // 保持 resources.arsc 的原版包名 origPkg 不变，与运行时还原后的 Context.getPackageName() == origPkg 100% 匹配，
+                                    // 确保 getResources().getIdentifier("yw_1222", "drawable", pkg) 100% 精准命中！
+                                    onProgress?.invoke("正在写入原生资源表并执行 4 字节对齐...")
                                     val rawArsc = zip.getInputStream(entry).use { it.readBytes() }
-                                    val patchedArsc = ArscPackagePatcher.patchArscPackageName(
-                                        rawArsc = rawArsc,
-                                        origPkg = origPkg,
-                                        newPkg = newPkg
-                                    )
                                     writeAlignedStoredEntry(
                                         zos = zos,
                                         countingOut = countingOut,
                                         entryName = name,
-                                        data = patchedArsc,
+                                        data = rawArsc,
                                         alignment = 4
                                     )
                                 }
@@ -526,6 +572,10 @@ object ApkCloneEngine {
                     ?.entries
                     ?.joinToString("||") { "${it.key}=${it.value}" }
                     .orEmpty()
+                val permMapStr = manifestPatchResult?.permissionMap
+                    ?.entries
+                    ?.joinToString("||") { "${it.key}=${it.value}" }
+                    .orEmpty()
 
                 val configProps = Properties().apply {
                     setProperty("engineVersion", ENGINE_PATCH_VERSION.toString())
@@ -538,6 +588,7 @@ object ApkCloneEngine {
                     setProperty("origAppComponentFactory", origFactory)
                     setProperty("virtualAndroidId", generateVirtualAndroidId(detectedOrigPkg, instanceIndex))
                     setProperty("authorityMap", authMapStr)
+                    setProperty("permissionMap", permMapStr)
                 }
 
                 val configBytes = ByteArrayOutputStream().use { bos ->
