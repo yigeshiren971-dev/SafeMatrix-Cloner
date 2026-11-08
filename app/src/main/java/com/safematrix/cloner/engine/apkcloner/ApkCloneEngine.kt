@@ -25,19 +25,18 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 /**
- * 灵境矩阵 · 独立包名分身编译与安装引擎 (ApkCloneEngine v1.4.0)
+ * 灵境矩阵 · 独立包名分身编译与安装引擎 (ApkCloneEngine v1.5.0)
  *
- * 核心原理（彻底解决多开分身共用同一账号/互相顶号，以及提示「手机网络不太顺畅」无法登录问题）：
+ * 核心原理（彻底解决多开分身共用同一账号/互相顶号、「手机网络不太顺畅」及「提示需要清除缓存/闪退」问题）：
  * 1. 每个分身实例 (#1, #2, #3...) 拥有全系统唯一的独立包名 `<origPkg>.ljm<index>`。
  * 2. 安装后由 Android Linux 内核分配完全独立的 UID (`u0_aXXX`) 与物理隔离数据目录 `/data/user/0/<origPkg>.ljm<index>`，
  *    使每个分身的 SQLite 数据库、SharedPreferences、MMKV、WebView Cookie 与登录 Token 100% 物理隔离。
- * 3. 自动注入 `ljm_runtime_hook.dex` 运行时环境自愈模块与原版官方签名证书 (`origSigHex` / `origSourceDir`)，
- *    同时保持 `resources.arsc` 原始资源包名不变，使阿里无线保镖 (`libsgmain.so` / `yw_1222.jpg`)、
- *    MtopSDK、微信、QQ 等安全校验 100% 正常通过，彻底消除「手机网络不太顺畅」报错。
+ * 3. 自动注入 `ljm_runtime_hook.dex` 无感签名与目录自愈模块，并同步对齐 `resources.arsc` 包名与原版官方签名证书 (`origSigHex`)，
+ *    保持分身 `sourceDir` 与 `Context.getPackageName()` 100% 内部自洽，彻底消除 SafeMode「需要清除缓存」弹窗与「手机网络不太顺畅」报错。
  */
 object ApkCloneEngine {
 
-    private const val ENGINE_PATCH_VERSION = 104
+    private const val ENGINE_PATCH_VERSION = 105
     private const val RUNTIME_HOOK_ASSET_NAME = "ljm_runtime_hook.dex"
     private const val CLONE_CONFIG_ENTRY_NAME = "assets/ljm_clone_config.properties"
 
@@ -200,6 +199,8 @@ object ApkCloneEngine {
             val outDir = File(context.cacheDir, "clones_apk").apply { mkdirs() }
             // 清理旧版本引擎生成的缓存 APK
             File(outDir, "${clonePkg}.apk").delete()
+            File(outDir, "${clonePkg}_v104.apk").delete()
+            File(outDir, "${clonePkg}_v104_unsigned.apk").delete()
             val unsignedApkFile = File(outDir, "${clonePkg}_v${ENGINE_PATCH_VERSION}_unsigned.apk")
             val signedApkFile = File(outDir, "${clonePkg}_v${ENGINE_PATCH_VERSION}.apk")
 
@@ -465,15 +466,20 @@ object ApkCloneEngine {
                                 }
 
                                 "resources.arsc" -> {
-                                    // 保持原版 resources.arsc 内部包名不变，确保阿里无线保镖 (libsgmain.so)
-                                    // 通过 getIdentifier("yw_1222", "drawable", origPkg) 100% 正常读取加密密钥图片！
-                                    onProgress?.invoke("正在对齐原生资源表 (4 字节对齐)...")
+                                    // 同步更新 resources.arsc 内部包名为分身包名 newPkg，使其与 Context.getPackageName()
+                                    // 及 AndroidManifest.xml 100% 一致，同时确保 getIdentifier("yw_1222", "drawable", pkg) 精准命中！
+                                    onProgress?.invoke("正在同步原生资源表并执行 4 字节对齐...")
                                     val rawArsc = zip.getInputStream(entry).use { it.readBytes() }
+                                    val patchedArsc = ArscPackagePatcher.patchArscPackageName(
+                                        rawArsc = rawArsc,
+                                        origPkg = origPkg,
+                                        newPkg = newPkg
+                                    )
                                     writeAlignedStoredEntry(
                                         zos = zos,
                                         countingOut = countingOut,
                                         entryName = name,
-                                        data = rawArsc,
+                                        data = patchedArsc,
                                         alignment = 4
                                     )
                                 }
@@ -496,10 +502,13 @@ object ApkCloneEngine {
                     }
                 }
 
-                // 注入运行时签名与网络自愈引擎 DEX (classes<N+1>.dex)
-                onProgress?.invoke("正在注入登录网络通信自愈引擎...")
+                // 注入运行时签名与缓存自愈引擎 DEX（置于首个连续未占用的 classes<N>.dex 槽位，确保 ART 100% 加载）
+                onProgress?.invoke("正在注入登录签名与缓存自愈引擎...")
                 val hookDexBytes = context.assets.open(RUNTIME_HOOK_ASSET_NAME).use { it.readBytes() }
-                val hookDexIndex = maxDexIndex + 1
+                var hookDexIndex = 1
+                while (writtenEntries.contains(if (hookDexIndex == 1) "classes.dex" else "classes${hookDexIndex}.dex")) {
+                    hookDexIndex += 1
+                }
                 val hookDexEntryName = if (hookDexIndex == 1) "classes.dex" else "classes${hookDexIndex}.dex"
                 if (writtenEntries.add(hookDexEntryName)) {
                     val dexEntry = ZipEntry(hookDexEntryName).apply {

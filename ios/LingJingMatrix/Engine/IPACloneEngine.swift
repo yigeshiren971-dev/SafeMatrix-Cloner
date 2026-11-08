@@ -109,7 +109,7 @@ enum IPACloneEngine {
             "clonedBundleId": clonedBundleId,
             "isolatedScheme": isolatedScheme,
             "virtualVendorId": UUID().uuidString,
-            "engineVersion": "1.4.0",
+            "engineVersion": "1.5.0",
             "createdAt": ISO8601DateFormatter().string(from: Date())
         ]
         if let profileData = try? JSONSerialization.data(withJSONObject: profileDict, options: [.prettyPrinted]) {

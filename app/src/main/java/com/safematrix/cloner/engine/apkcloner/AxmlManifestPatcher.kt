@@ -538,6 +538,12 @@ object AxmlManifestPatcher {
                     val appBuf = ByteBuffer.wrap(appChunk).order(ByteOrder.LITTLE_ENDIAN)
                     appBuf.putInt(4, newChunkSize)
                     appBuf.putShort(28, (attrCount + 1).toShort())
+                    for (specialOff in intArrayOf(30, 32, 34)) {
+                        val idx1Based = appBuf.getShort(specialOff).toInt() and 0xFFFF
+                        if (idx1Based > applicationFactoryInsertIndex) {
+                            appBuf.putShort(specialOff, (idx1Based + 1).toShort())
+                        }
+                    }
                     outStream.write(appChunk)
                 }
 

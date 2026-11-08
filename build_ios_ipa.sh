@@ -5,7 +5,7 @@ PROJECT_DIR="/Users/wang/Google开发An"
 IOS_DIR="$PROJECT_DIR/ios/LingJingMatrix"
 BUILD_DIR="/tmp/ljm_ios_ipa_build"
 APP_BUNDLE="$BUILD_DIR/Payload/LingJingMatrix.app"
-IPA_OUTPUT="$PROJECT_DIR/灵境矩阵_iOS_v1.4.0.ipa"
+IPA_OUTPUT="$PROJECT_DIR/灵境矩阵_iOS_v1.5.0.ipa"
 
 echo "=== [1/5] 准备 iOS 构建工作目录 ==="
 rm -rf "$BUILD_DIR"
@@ -88,9 +88,9 @@ cat > "$APP_BUNDLE/Info.plist" << 'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.4.0</string>
+	<string>1.5.0</string>
 	<key>CFBundleVersion</key>
-	<string>104</string>
+	<string>105</string>
 	<key>DTPlatformName</key>
 	<string>iphoneos</string>
 	<key>LSRequiresIPhoneOS</key>
@@ -166,7 +166,7 @@ ICON_SRC="$IOS_DIR/Assets.xcassets/AppIcon.appiconset/icon_1024.png"
 /usr/bin/codesign --force --deep --sign - "$APP_BUNDLE"
 
 echo "=== [5/5] 打包生成 iOS IPA 安装包 ==="
-rm -f "$IPA_OUTPUT"
+rm -f "$IPA_OUTPUT" "$PROJECT_DIR/灵境矩阵_iOS_v1.4.0.ipa"
 cd "$BUILD_DIR"
 /usr/bin/zip -qry -9 "$IPA_OUTPUT" Payload
 ls -lh "$IPA_OUTPUT"
