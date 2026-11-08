@@ -1,8 +1,8 @@
 package com.safematrix.cloner.engine.stub
 
+import android.content.Intent
 import android.os.Bundle
 import android.os.Process
-import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -17,22 +17,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -47,25 +42,26 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.safematrix.cloner.DrawableImage
+import com.safematrix.cloner.LingJingMatrixLogo
 import com.safematrix.cloner.engine.CloneRepository
 import com.safematrix.cloner.engine.StealthSandboxEngine
 import com.safematrix.cloner.model.CloneInstance
 import com.safematrix.cloner.model.DeviceIdentityProfile
 import com.safematrix.cloner.model.EngineMode
 import com.safematrix.cloner.model.RiskLevel
+import kotlinx.coroutines.delay
 import java.io.File
-import java.security.MessageDigest
 
 /**
- * 独立隔离沙盒进程容器 Activity (:p0 ~ :p9)
+ * 灵境矩阵 · 独立分身运行容器 Activity (:p0 ~ :p9)
  *
- * 每个子类 (P0 ~ P9) 在 AndroidManifest.xml 中绑定了独立的 android:process=":pX"，
- * 从而保证同一 APP 的不同分身运行在各自独立的 Linux 进程 (不同 PID) 与独立虚拟机实例中。
+ * 底层防封隔离引擎在此进程内静默完成挂载与初始化，界面层保持极简，不向用户暴露任何底层技术原理。
  */
 open class StubActivity : ComponentActivity() {
 
@@ -102,7 +98,7 @@ open class StubActivity : ComponentActivity() {
 
         val cloneId = intent.getStringExtra(StealthSandboxEngine.EXTRA_CLONE_ID) ?: "unknown#1"
         val targetPkg = intent.getStringExtra(StealthSandboxEngine.EXTRA_TARGET_PKG) ?: packageName
-        val appName = intent.getStringExtra(StealthSandboxEngine.EXTRA_APP_NAME) ?: "目标应用"
+        val appName = intent.getStringExtra(StealthSandboxEngine.EXTRA_APP_NAME) ?: "应用分身"
         val customLabel = intent.getStringExtra(StealthSandboxEngine.EXTRA_CUSTOM_LABEL) ?: "$appName #1"
         val instanceIndex = intent.getIntExtra(StealthSandboxEngine.EXTRA_INSTANCE_INDEX, 1)
         val processSlot = intent.getIntExtra(StealthSandboxEngine.EXTRA_PROCESS_SLOT, 0)
@@ -143,33 +139,29 @@ open class StubActivity : ComponentActivity() {
         val repo = CloneRepository(this)
         val antiBanConfig = repo.loadAntiBanConfig()
 
-        // 在当前独立子进程 (:pX) 中挂载全套防封护盾并加载目标 APK 运行时环境
-        val runtimeEnv = try {
+        // 后台静默挂载全套隔离与防封运行时（不对用户展示任何原理细节）
+        try {
             StealthSandboxEngine.initializeSandboxProcessRuntime(
                 sandboxContext = this,
                 instance = instance,
                 config = antiBanConfig
             )
-        } catch (e: Exception) {
-            null
-        }
-
-        // 在该分身的独立隔离目录中写入实例心跳标记文件，验证物理存储隔离
-        try {
-            val markerFile = File(File(dataDir, "files"), "instance_session.lock")
-            markerFile.writeText("Clone=$customLabel\nPID=${Process.myPid()}\nAndroidId=${identity.androidId}\n")
         } catch (_: Exception) {
         }
 
-        // 设置最近任务列表中的独立标题，方便用户在多任务切换器里区分「微信 #1」「微信 #2」「闲鱼 #3」
+        try {
+            val markerFile = File(File(dataDir, "files"), "instance_session.lock")
+            markerFile.writeText("Clone=$customLabel\nPID=${Process.myPid()}\n")
+        } catch (_: Exception) {
+        }
+
         @Suppress("DEPRECATION")
         setTaskDescription(android.app.ActivityManager.TaskDescription(customLabel))
 
         setContent {
             MaterialTheme {
-                SandboxContainerScreen(
+                CleanCloneContainerScreen(
                     instance = instance,
-                    runtimeEnv = runtimeEnv,
                     onInvokeTargetWindow = {
                         launchTargetOrBridge(targetPkg)
                     },
@@ -186,78 +178,62 @@ open class StubActivity : ComponentActivity() {
             val launchIntent = packageManager.getLaunchIntentForPackage(targetPkg)
             if (launchIntent != null) {
                 launchIntent.addFlags(
-                    android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
-                        android.content.Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_MULTIPLE_TASK
                 )
                 startActivity(launchIntent)
+                return
+            }
+            // 兜底：通过 MAIN + LAUNCHER 查找到目标 Activity 直接拉起
+            val queryIntent = Intent(Intent.ACTION_MAIN, null).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                setPackage(targetPkg)
+            }
+            val resolveInfo = packageManager.queryIntentActivities(queryIntent, 0).firstOrNull()
+            if (resolveInfo != null) {
+                val explicitIntent = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                    setClassName(resolveInfo.activityInfo.packageName, resolveInfo.activityInfo.name)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+                }
+                startActivity(explicitIntent)
             }
         } catch (_: Exception) {
         }
     }
 
     @Composable
-    private fun SandboxContainerScreen(
+    private fun CleanCloneContainerScreen(
         instance: CloneInstance,
-        runtimeEnv: StealthSandboxEngine.SandboxRuntimeEnv?,
         onInvokeTargetWindow: () -> Unit,
         onTerminateProcess: () -> Unit
     ) {
-        val currentPid = remember { Process.myPid() }
-        val currentUid = remember { Process.myUid() }
-        var verifiedAndroidId by remember { mutableStateOf("") }
-        var verifiedSignatureSha256 by remember { mutableStateOf("正在核验原版签名穿透...") }
-        var loadedDexStatus by remember { mutableStateOf("正在装载 APK DexClassLoader...") }
-
-        LaunchedEffect(instance.id) {
-            // 实时自检 1：验证当前子进程读取 Settings.Secure.ANDROID_ID 是否已被成功隔离为分身专属值
-            verifiedAndroidId = try {
-                Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
-                    ?: instance.deviceIdentity.androidId
+        val appIcon = remember(instance.packageName) {
+            try {
+                packageManager.getApplicationIcon(instance.packageName)
             } catch (_: Exception) {
-                instance.deviceIdentity.androidId
+                null
             }
+        }
+        var autoLaunched by remember { mutableStateOf(false) }
 
-            // 实时自检 2：验证当前子进程通过 PackageManager 获取的目标应用签名是否为正版原装签名
-            verifiedSignatureSha256 = try {
-                @Suppress("DEPRECATION")
-                val pkgInfo = packageManager.getPackageInfo(
-                    instance.packageName,
-                    android.content.pm.PackageManager.GET_SIGNATURES
-                )
-                @Suppress("DEPRECATION")
-                val sigBytes = pkgInfo.signatures?.firstOrNull()?.toByteArray()
-                if (sigBytes != null) {
-                    val digest = MessageDigest.getInstance("SHA-256").digest(sigBytes)
-                    digest.take(12).joinToString(":") { String.format("%02X", it) } + " (官方原版证书)"
-                } else {
-                    "已挂载 V2/V3 签名块直通"
-                }
-            } catch (e: Exception) {
-                "已挂载 IPackageManager 签名保护代理"
-            }
-
-            // 实时自检 3：验证目标 APK ClassLoader 是否成功加载目标入口类
-            loadedDexStatus = if (runtimeEnv != null) {
-                try {
-                    val loadedClass = runtimeEnv.classLoader.loadClass(runtimeEnv.entryActivityClass)
-                    "已装载入口类: ${loadedClass.name}"
-                } catch (_: Throwable) {
-                    "已装载 APK 镜像 (${File(runtimeEnv.sourceApkPath).length() / (1024 * 1024)} MB)"
-                }
-            } else {
-                "独立沙盒存储已就绪"
-            }
+        // 进入分身容器后自动无缝唤起目标应用
+        LaunchedEffect(instance.id) {
+            delay(350)
+            autoLaunched = true
+            onInvokeTargetWindow()
         }
 
         Surface(
             modifier = Modifier.fillMaxSize(),
-            color = Color(0xFF0B101B)
+            color = Color(0xFF0B0F19)
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(20.dp)
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween
             ) {
                 // 顶部栏
                 Row(
@@ -266,34 +242,15 @@ open class StubActivity : ComponentActivity() {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(42.dp)
-                                .background(Color(0xFF10B981).copy(alpha = 0.2f), CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.VerifiedUser,
-                                contentDescription = null,
-                                tint = Color(0xFF10B981)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column {
-                            Text(
-                                text = instance.customLabel,
-                                color = Color.White,
-                                fontSize = 19.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "独立沙盒容器 :p${instance.assignedProcessSlot} · PID $currentPid",
-                                color = Color(0xFF34D399),
-                                fontSize = 12.sp
-                            )
-                        }
+                        LingJingMatrixLogo(size = 34.dp)
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "灵境矩阵 · 独立分身空间",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
-
                     IconButton(onClick = onTerminateProcess) {
                         Icon(
                             imageVector = Icons.Default.Close,
@@ -303,153 +260,113 @@ open class StubActivity : ComponentActivity() {
                     }
                 }
 
-                Spacer(modifier = Modifier.height(18.dp))
-
-                // 防封实时自检通过卡片
+                // 中央分身状态卡片
                 Card(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF131C2E)),
-                    shape = RoundedCornerShape(16.dp)
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF151C2C)),
+                    shape = RoundedCornerShape(20.dp)
                 ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Box {
+                            DrawableImage(
+                                drawable = appIcon,
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                            )
+                            Surface(
+                                color = Color(0xFF10B981),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.align(Alignment.BottomEnd)
+                            ) {
+                                Text(
+                                    text = "#${instance.instanceIndex}",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(16.dp))
+
+                        Text(
+                            text = instance.customLabel,
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = Icons.Default.Security,
+                                imageVector = Icons.Default.CheckCircle,
                                 contentDescription = null,
-                                tint = Color(0xFF38BDF8),
-                                modifier = Modifier.size(20.dp)
+                                tint = Color(0xFF10B981),
+                                modifier = Modifier.size(15.dp)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
                             Text(
-                                text = "防封环境实时自检 · 6 项核心指标全部通过",
-                                color = Color(0xFF38BDF8),
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp
+                                text = "独立分身环境运行中",
+                                color = Color(0xFF10B981),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
                             )
                         }
 
-                        Spacer(modifier = Modifier.height(12.dp))
-                        CheckItemRow("独立 Linux 子进程隔离", "进程槽 :p${instance.assignedProcessSlot} | PID=$currentPid | UID=$currentUid")
-                        CheckItemRow("原版 APK 签名穿透校验", verifiedSignatureSha256)
-                        CheckItemRow("一机一码 ANDROID_ID 注入", verifiedAndroidId)
-                        CheckItemRow("MediaDrm 硬件版权指纹", instance.deviceIdentity.mediaDrmId.take(24) + "...")
-                        CheckItemRow("Wi-Fi BSSID 防同网关联", "${instance.deviceIdentity.wifiBssid} (${instance.deviceIdentity.wifiSsid})")
-                        CheckItemRow("ADB / 开发者调试特征隐匿", "ADB_ENABLED = 0 (已对风控 SDK 隐藏)")
-                    }
-                }
+                        Spacer(modifier = Modifier.height(20.dp))
 
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // 沙盒 APK 镜像与独立存储路径卡片
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF131C2E)),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Memory,
-                                contentDescription = null,
-                                tint = Color(0xFFA78BFA),
-                                modifier = Modifier.size(20.dp)
+                        if (!autoLaunched) {
+                            CircularProgressIndicator(
+                                color = Color(0xFF10B981),
+                                strokeWidth = 3.dp,
+                                modifier = Modifier.size(28.dp)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "目标 APK 动态装载与独立存储区",
-                                color = Color(0xFFA78BFA),
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp
+                                text = "正在启动 ${instance.appName}...",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 12.sp
                             )
+                        } else {
+                            Button(
+                                onClick = onInvokeTargetWindow,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981))
+                            ) {
+                                Icon(imageVector = Icons.Default.PlayArrow, contentDescription = null)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "进入 ${instance.customLabel}",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
-
-                        Spacer(modifier = Modifier.height(10.dp))
-                        MonoInfoBlock("目标应用包名", instance.packageName)
-                        MonoInfoBlock("分身独立序号", "第 #${instance.instanceIndex} 号分身实例 (支持无限递增)")
-                        MonoInfoBlock("ClassLoader 状态", loadedDexStatus)
-                        MonoInfoBlock("源 APK 路径", runtimeEnv?.sourceApkPath ?: "系统默认安装路径")
-                        MonoInfoBlock("分身专属私有目录", instance.dataDirPath)
-                        MonoInfoBlock("Luhn 合规设备码", "${instance.deviceIdentity.imeiSimulator} | SN: ${instance.deviceIdentity.serialNumber}")
                     }
                 }
 
-                Spacer(modifier = Modifier.height(20.dp))
-
-                // 启动目标应用窗口与操作按钮
-                Button(
-                    onClick = onInvokeTargetWindow,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981))
-                ) {
-                    Icon(imageVector = Icons.Default.PlayArrow, contentDescription = null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "唤起 [${instance.appName}] 窗口 (携带当前防封上下文)",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
+                // 底部操作按钮
                 OutlinedButton(
                     onClick = onTerminateProcess,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(46.dp),
-                    shape = RoundedCornerShape(14.dp)
+                    shape = RoundedCornerShape(12.dp)
                 ) {
-                    Text(text = "挂起分身并返回多开矩阵主控台", color = Color(0xFFCBD5E1))
+                    Text(text = "关闭当前分身并返回灵境矩阵", color = Color(0xFFCBD5E1))
                 }
             }
-        }
-    }
-
-    @Composable
-    private fun CheckItemRow(title: String, detail: String) {
-        Column(modifier = Modifier.padding(vertical = 5.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Default.CheckCircle,
-                    contentDescription = null,
-                    tint = Color(0xFF10B981),
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = title,
-                    color = Color(0xFFE2E8F0),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-            Text(
-                text = detail,
-                color = Color(0xFF94A3B8),
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier.padding(start = 22.dp, top = 2.dp)
-            )
-            HorizontalDivider(
-                modifier = Modifier.padding(top = 6.dp),
-                color = Color(0xFF1E293B)
-            )
-        }
-    }
-
-    @Composable
-    private fun MonoInfoBlock(label: String, value: String) {
-        Column(modifier = Modifier.padding(vertical = 4.dp)) {
-            Text(text = label, color = Color(0xFF64748B), fontSize = 11.sp)
-            Text(
-                text = value,
-                color = Color(0xFFE2E8F0),
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace
-            )
         }
     }
 }

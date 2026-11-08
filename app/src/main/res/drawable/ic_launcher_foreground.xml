@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 后层矩阵卡片（代表无限扩展分身层 #2） -->
+    <path
+        android:pathData="M44,28 L74,28 A8,8 0 0,1 82,36 L82,66 A8,8 0 0,1 74,74 L44,74 A8,8 0 0,1 36,66 L36,36 A8,8 0 0,1 44,28 Z"
+        android:strokeWidth="2.5"
+        android:strokeColor="#38BDF8"
+        android:fillColor="#2638BDF8" />
+
+    <!-- 中层矩阵偏移框（代表分身层 #1） -->
+    <path
+        android:pathData="M34,34 L64,34 A8,8 0 0,1 72,42 L72,72 A8,8 0 0,1 64,80 L34,80 A8,8 0 0,1 26,72 L26,42 A8,8 0 0,1 34,34 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="26"
+                android:startY="34"
+                android:endX="72"
+                android:endY="80"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#10B981" />
+                <item android:offset="1.0" android:color="#059669" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 矩阵核心四宫格灵境符号 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M35,43 L46,43 A2.5,2.5 0 0,1 48.5,45.5 L48.5,54.5 A2.5,2.5 0 0,1 46,57 L35,57 A2.5,2.5 0 0,1 32.5,54.5 L32.5,45.5 A2.5,2.5 0 0,1 35,43 Z" />
+
+    <path
+        android:fillColor="#E2F8F0"
+        android:pathData="M53,43 L62,43 A2.5,2.5 0 0,1 64.5,45.5 L64.5,54.5 A2.5,2.5 0 0,1 62,57 L53,57 A2.5,2.5 0 0,1 50.5,54.5 L50.5,45.5 A2.5,2.5 0 0,1 53,43 Z" />
+
+    <path
+        android:fillColor="#E2F8F0"
+        android:pathData="M35,60 L46,60 A2.5,2.5 0 0,1 48.5,62.5 L48.5,70.5 A2.5,2.5 0 0,1 46,73 L35,73 A2.5,2.5 0 0,1 32.5,70.5 L32.5,62.5 A2.5,2.5 0 0,1 35,60 Z" />
+
+    <!-- 右下角无限加号 (+) 节点 -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M57.5,61.5 L57.5,71.5 M52.5,66.5 L62.5,66.5" />
+</vector>

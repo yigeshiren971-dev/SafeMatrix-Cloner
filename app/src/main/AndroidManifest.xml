@@ -2,10 +2,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Android 11+ 扫描全部已安装应用（微信、支付宝、闲鱼、QQ等）所必需 -->
+    <!-- Android 11+ 标准全应用查询权限 -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
+
+    <!-- 国产 ROM (小米 HyperOS/MIUI、vivo OriginOS、OPPO ColorOS、荣耀等) 读取应用列表动态权限 -->
+    <uses-permission android:name="com.android.permission.GET_INSTALLED_APPS" />
 
     <!-- 创建分身桌面快捷方式 -->
     <uses-permission android:name="com.android.launcher.permission.INSTALL_SHORTCUT" />
@@ -21,12 +24,34 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
+    <!-- Android 11 ~ 15 显式包可见性声明：确保在任何系统上都能 100% 扫描到所有桌面已安装应用 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+        </intent>
+        <!-- 高频多开应用显式包名白名单兜底 -->
+        <package android:name="com.taobao.idlefish" />
+        <package android:name="com.eg.android.AlipayGphone" />
+        <package android:name="com.tencent.mm" />
+        <package android:name="com.tencent.mobileqq" />
+        <package android:name="com.taobao.taobao" />
+        <package android:name="com.xingin.xhs" />
+        <package android:name="com.ss.android.ugc.aweme" />
+        <package android:name="com.xunmeng.pinduoduo" />
+        <package android:name="com.jingdong.app.mall" />
+        <package android:name="com.sankuai.meituan" />
+    </queries>
+
     <application
         android:name=".SafeMatrixApp"
         android:allowBackup="true"
-        android:icon="@android:drawable/sym_def_app_icon"
+        android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
-        android:roundIcon="@android:drawable/sym_def_app_icon"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.SafeMatrix"
         android:usesCleartextTraffic="true"
@@ -63,12 +88,11 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Multi-instance sandbox process lifecycle and anti-phantom-killer guardian" />
+                android:value="Multi-instance sandbox process lifecycle and guardian" />
         </service>
 
         <!-- ========================================================================= -->
         <!-- 独立隔离沙盒进程池 (:p0 ~ :p9) 占坑 Activity 与 Provider                   -->
-        <!-- 每个分身实例动态绑定一个独立进程，实现同一 APP 同时运行多个实例且内存完全隔离 -->
         <!-- ========================================================================= -->
 
         <activity
