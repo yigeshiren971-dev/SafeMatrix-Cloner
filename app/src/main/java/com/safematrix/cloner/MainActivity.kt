@@ -44,19 +44,24 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.safematrix.cloner.engine.CloneRepository
+import com.safematrix.cloner.engine.apkcloner.ApkCloneEngine
 import com.safematrix.cloner.model.CloneInstance
 import com.safematrix.cloner.model.EngineMode
 import com.safematrix.cloner.model.InstalledAppInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -197,6 +202,7 @@ fun LingJingMatrixLogo(size: Dp = 42.dp) {
 @Composable
 fun LingJingMainScreen() {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val repository = remember { CloneRepository(context) }
 
@@ -205,15 +211,23 @@ fun LingJingMainScreen() {
     var installedApps by remember { mutableStateOf<List<InstalledAppInfo>>(emptyList()) }
     var isLoadingApps by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
+    var installStateTick by remember { mutableIntStateOf(0) }
 
     // 弹窗控制
     var selectedAppForClone by remember { mutableStateOf<InstalledAppInfo?>(null) }
     var selectedCloneDetail by remember { mutableStateOf<CloneInstance?>(null) }
 
+    // 独立分身 APK 构建与安装状态
+    var buildingCloneTarget by remember { mutableStateOf<CloneInstance?>(null) }
+    var buildingProgressMsg by remember { mutableStateOf("") }
+    var pendingInstallApkFile by remember { mutableStateOf<File?>(null) }
+    var waitingUnknownSourcesPermission by remember { mutableStateOf(false) }
+
     fun loadAllData() {
         scope.launch {
             val loadedClones = repository.loadCloneInstances()
             clones = loadedClones
+            installStateTick++
             isLoadingApps = true
             installedApps = withContext(Dispatchers.IO) {
                 repository.scanInstalledApps(loadedClones)
@@ -222,11 +236,97 @@ fun LingJingMainScreen() {
         }
     }
 
+    fun buildAndActivateClone(clone: CloneInstance, forceRebuild: Boolean = false) {
+        if (buildingCloneTarget != null) return
+        scope.launch {
+            if (forceRebuild) {
+                val clonePkg = ApkCloneEngine.getClonePackageName(clone.packageName, clone.instanceIndex)
+                File(context.cacheDir, "clones_apk/${clonePkg}.apk").delete()
+                File(context.cacheDir, "clones_apk/${clonePkg}_unsigned.apk").delete()
+            }
+            buildingCloneTarget = clone
+            buildingProgressMsg = "正在为「${clone.customLabel}」构建独立账号隔离空间..."
+            val buildResult = withContext(Dispatchers.IO) {
+                ApkCloneEngine.buildSignedCloneApk(
+                    context = context,
+                    instance = clone,
+                    onProgress = { msg ->
+                        buildingProgressMsg = msg
+                    }
+                )
+            }
+            buildingCloneTarget = null
+
+            buildResult.onSuccess { apkFile ->
+                pendingInstallApkFile = apkFile
+                if (!ApkCloneEngine.canRequestPackageInstalls(context)) {
+                    waitingUnknownSourcesPermission = true
+                    Toast.makeText(
+                        context,
+                        "请先开启「允许安装未知应用」权限，返回后将自动为您安装独立分身",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    context.startActivity(ApkCloneEngine.openManageUnknownAppSourcesIntent(context))
+                } else {
+                    ApkCloneEngine.requestInstallCloneApk(context, apkFile).onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            "调起系统安装器失败：${err.message}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }.onFailure { err ->
+                Toast.makeText(
+                    context,
+                    "分身包生成失败：${err.message ?: "请检查源应用是否正常"}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    fun launchOrActivateClone(clone: CloneInstance) {
+        if (ApkCloneEngine.isCloneInstalled(context, clone)) {
+            val result = repository.launchClone(clone)
+            clones = repository.loadCloneInstances()
+            result.onFailure { err ->
+                Toast.makeText(
+                    context,
+                    err.message ?: "分身启动失败",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        } else {
+            buildAndActivateClone(clone, forceRebuild = false)
+        }
+    }
+
     // 针对国产定制系统（小米 HyperOS/MIUI、OPPO ColorOS、vivo OriginOS 等）动态申请读取已安装应用列表权限
     val getInstalledAppsPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
         loadAllData()
+    }
+
+    // 每次返回前台时自动刷新各分身的独立包安装状态，并在刚授权「安装未知应用」后自动续接安装
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                clones = repository.loadCloneInstances()
+                installStateTick++
+                if (waitingUnknownSourcesPermission && ApkCloneEngine.canRequestPackageInstalls(context)) {
+                    waitingUnknownSourcesPermission = false
+                    pendingInstallApkFile?.let { apk ->
+                        ApkCloneEngine.requestInstallCloneApk(context, apk)
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -275,7 +375,7 @@ fun LingJingMainScreen() {
                                     shape = RoundedCornerShape(6.dp)
                                 ) {
                                     Text(
-                                        text = "v1.1.0",
+                                        text = "v1.2.0",
                                         color = Color(0xFF10B981),
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
@@ -336,17 +436,10 @@ fun LingJingMainScreen() {
             when (currentTab) {
                 0 -> CloneWorkspaceScreen(
                     clones = clones,
+                    installStateTick = installStateTick,
                     onAddClick = { currentTab = 1 },
                     onLaunchClone = { clone ->
-                        val result = repository.launchClone(clone)
-                        clones = repository.loadCloneInstances()
-                        result.onFailure { err ->
-                            Toast.makeText(
-                                context,
-                                err.message ?: "分身启动失败",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
+                        launchOrActivateClone(clone)
                     },
                     onInspectClone = { clone ->
                         selectedCloneDetail = clone
@@ -385,7 +478,7 @@ fun LingJingMainScreen() {
         }
     }
 
-    // 创建分身弹窗（支持一次批量无限创建）
+    // 创建分身弹窗（支持一次批量无限创建，并在创建后自动生成独立分身包）
     selectedAppForClone?.let { app ->
         CreateCloneDialog(
             app = app,
@@ -393,13 +486,14 @@ fun LingJingMainScreen() {
             onDismiss = { selectedAppForClone = null },
             onConfirmCreate = { customTag, batchCount ->
                 scope.launch {
-                    repository.createCloneInstances(
+                    val createdList = repository.createCloneInstances(
                         app = app,
                         count = batchCount,
                         customTagPrefix = customTag,
                         engineMode = EngineMode.STEALTH_SANDBOX
                     )
                     clones = repository.loadCloneInstances()
+                    installStateTick++
                     installedApps = withContext(Dispatchers.IO) {
                         repository.scanInstalledApps(clones)
                     }
@@ -407,23 +501,73 @@ fun LingJingMainScreen() {
                     currentTab = 0
                     Toast.makeText(
                         context,
-                        "已为「${app.appName}」创建 $batchCount 个独立分身",
+                        "已为「${app.appName}」创建 $batchCount 个独立分身，正在生成独立账号空间...",
                         Toast.LENGTH_SHORT
                     ).show()
+                    createdList.firstOrNull()?.let { firstClone ->
+                        if (!ApkCloneEngine.isCloneInstalled(context, firstClone)) {
+                            buildAndActivateClone(firstClone, forceRebuild = false)
+                        }
+                    }
                 }
             }
         )
     }
 
+    // 独立分身构建进度弹窗
+    buildingCloneTarget?.let { targetClone ->
+        AlertDialog(
+            onDismissRequest = {},
+            containerColor = Color(0xFF151C2C),
+            title = {
+                Text(
+                    text = "正在生成独立分身 · ${targetClone.customLabel}",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    color = Color.White
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    CircularProgressIndicator(color = Color(0xFF10B981))
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = buildingProgressMsg,
+                        fontSize = 12.sp,
+                        color = Color(0xFFCBD5E1)
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "完成后请在系统弹窗中点击「安装」，即可拥有完全独立的账号与存储空间，绝不与原应用或其他分身串号",
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                }
+            },
+            confirmButton = {}
+        )
+    }
+
     // 分身管理弹窗（简洁明了，不向用户暴露任何底层实现原理）
     selectedCloneDetail?.let { clone ->
+        val isCloneInstalled = remember(clone.id, installStateTick) {
+            ApkCloneEngine.isCloneInstalled(context, clone)
+        }
         CloneManageDialog(
             clone = clone,
+            isCloneInstalled = isCloneInstalled,
             onDismiss = { selectedCloneDetail = null },
             onLaunch = {
                 selectedCloneDetail = null
-                repository.launchClone(clone)
-                clones = repository.loadCloneInstances()
+                launchOrActivateClone(clone)
+            },
+            onReinstallClone = {
+                selectedCloneDetail = null
+                buildAndActivateClone(clone, forceRebuild = true)
             },
             onCreateShortcut = {
                 val icon = try {
@@ -447,6 +591,7 @@ fun LingJingMainScreen() {
             onDelete = {
                 repository.deleteCloneInstance(clone.id)
                 clones = repository.loadCloneInstances()
+                installStateTick++
                 selectedCloneDetail = null
                 Toast.makeText(context, "已删除分身：${clone.customLabel}", Toast.LENGTH_SHORT).show()
             }
@@ -457,6 +602,7 @@ fun LingJingMainScreen() {
 @Composable
 fun CloneWorkspaceScreen(
     clones: List<CloneInstance>,
+    installStateTick: Int,
     onAddClick: () -> Unit,
     onLaunchClone: (CloneInstance) -> Unit,
     onInspectClone: (CloneInstance) -> Unit
@@ -598,6 +744,7 @@ fun CloneWorkspaceScreen(
                 items(clones, key = { it.id }) { clone ->
                     CloneGridCard(
                         clone = clone,
+                        installStateTick = installStateTick,
                         onLaunch = { onLaunchClone(clone) },
                         onInspect = { onInspectClone(clone) }
                     )
@@ -610,6 +757,7 @@ fun CloneWorkspaceScreen(
 @Composable
 fun CloneGridCard(
     clone: CloneInstance,
+    installStateTick: Int,
     onLaunch: () -> Unit,
     onInspect: () -> Unit
 ) {
@@ -620,6 +768,9 @@ fun CloneGridCard(
         } catch (e: Exception) {
             null
         }
+    }
+    val isCloneInstalled = remember(clone.id, installStateTick) {
+        ApkCloneEngine.isCloneInstalled(context, clone)
     }
 
     Card(
@@ -709,7 +860,11 @@ fun CloneGridCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
-                    color = Color(0xFF064E3B).copy(alpha = 0.5f),
+                    color = if (isCloneInstalled) {
+                        Color(0xFF064E3B).copy(alpha = 0.5f)
+                    } else {
+                        Color(0xFF1E3A8A).copy(alpha = 0.45f)
+                    },
                     shape = RoundedCornerShape(6.dp)
                 ) {
                     Row(
@@ -717,24 +872,24 @@ fun CloneGridCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            Icons.Default.CheckCircle,
+                            if (isCloneInstalled) Icons.Default.CheckCircle else Icons.Default.Download,
                             contentDescription = null,
-                            tint = Color(0xFF10B981),
+                            tint = if (isCloneInstalled) Color(0xFF10B981) else Color(0xFF38BDF8),
                             modifier = Modifier.size(11.dp)
                         )
                         Spacer(modifier = Modifier.width(3.dp))
                         Text(
-                            text = "独立就绪",
+                            text = if (isCloneInstalled) "独立账号就绪" else "待安装激活",
                             fontSize = 10.sp,
-                            color = Color(0xFF34D399)
+                            color = if (isCloneInstalled) Color(0xFF34D399) else Color(0xFF38BDF8)
                         )
                     }
                 }
 
                 Text(
-                    text = "点击启动 >",
+                    text = if (isCloneInstalled) "点击启动 >" else "点击激活 >",
                     fontSize = 11.sp,
-                    color = Color(0xFF10B981),
+                    color = if (isCloneInstalled) Color(0xFF10B981) else Color(0xFF38BDF8),
                     fontWeight = FontWeight.SemiBold
                 )
             }
@@ -1079,8 +1234,10 @@ fun CreateCloneDialog(
 @Composable
 fun CloneManageDialog(
     clone: CloneInstance,
+    isCloneInstalled: Boolean,
     onDismiss: () -> Unit,
     onLaunch: () -> Unit,
+    onReinstallClone: () -> Unit,
     onCreateShortcut: () -> Unit,
     onResetSpace: () -> Unit,
     onDelete: () -> Unit
@@ -1107,7 +1264,10 @@ fun CloneManageDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 ProfileRow("所属应用", clone.appName)
                 ProfileRow("分身序号", "第 #${clone.instanceIndex} 号独立分身")
-                ProfileRow("运行空间状态", "独立隔离存储已就绪")
+                ProfileRow(
+                    "账号隔离状态",
+                    if (isCloneInstalled) "独立账号空间已就绪（多账号不串号）" else "待安装激活独立分身包"
+                )
 
                 Spacer(modifier = Modifier.height(4.dp))
 
@@ -1119,6 +1279,19 @@ fun CloneManageDialog(
                     Icon(Icons.Default.AppShortcut, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("添加到手机桌面快捷方式", fontSize = 12.sp)
+                }
+
+                OutlinedButton(
+                    onClick = onReinstallClone,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        if (isCloneInstalled) "重新生成并修复独立分身包" else "立即生成并安装独立分身包",
+                        fontSize = 12.sp
+                    )
                 }
 
                 Row(
@@ -1155,7 +1328,10 @@ fun CloneManageDialog(
             ) {
                 Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(4.dp))
-                Text("启动该分身", fontWeight = FontWeight.Bold)
+                Text(
+                    if (isCloneInstalled) "启动该分身" else "安装并激活",
+                    fontWeight = FontWeight.Bold
+                )
             }
         },
         dismissButton = {

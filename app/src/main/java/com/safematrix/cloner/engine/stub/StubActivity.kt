@@ -1,11 +1,10 @@
 package com.safematrix.cloner.engine.stub
 
-import android.content.Intent
 import android.os.Bundle
 import android.os.Process
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,7 +16,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
@@ -35,33 +33,43 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.safematrix.cloner.DrawableImage
 import com.safematrix.cloner.LingJingMatrixLogo
 import com.safematrix.cloner.engine.CloneRepository
 import com.safematrix.cloner.engine.StealthSandboxEngine
+import com.safematrix.cloner.engine.apkcloner.ApkCloneEngine
 import com.safematrix.cloner.model.CloneInstance
 import com.safematrix.cloner.model.DeviceIdentityProfile
 import com.safematrix.cloner.model.EngineMode
 import com.safematrix.cloner.model.RiskLevel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * 灵境矩阵 · 独立分身运行容器 Activity (:p0 ~ :p9)
+ * 灵境矩阵 · 独立分身运行与自动构建容器 Activity (:p0 ~ :p9)
  *
- * 底层防封隔离引擎在此进程内静默完成挂载与初始化，界面层保持极简，不向用户暴露任何底层技术原理。
+ * 严格隔离原则：
+ * 绝不直接拉起未隔离的原版宿主应用包名 (<targetPkg>)，从而彻底杜绝多分身共用同一账号与互顶下线问题。
+ * 每个分身 (#1, #2, #3...) 均通过独立的 <targetPkg>.ljm<index> 隔离包运行在各自独立的 UID 与数据目录下。
  */
 open class StubActivity : ComponentActivity() {
 
@@ -155,6 +163,13 @@ open class StubActivity : ComponentActivity() {
         } catch (_: Exception) {
         }
 
+        // 如果该分身的独立隔离包已安装，直接秒级拉起独立包并关闭跳板页
+        if (ApkCloneEngine.isCloneInstalled(this, instance)) {
+            ApkCloneEngine.launchInstalledClone(this, instance)
+            finish()
+            return
+        }
+
         @Suppress("DEPRECATION")
         setTaskDescription(android.app.ActivityManager.TaskDescription(customLabel))
 
@@ -162,9 +177,6 @@ open class StubActivity : ComponentActivity() {
             MaterialTheme {
                 CleanCloneContainerScreen(
                     instance = instance,
-                    onInvokeTargetWindow = {
-                        launchTargetOrBridge(targetPkg)
-                    },
                     onTerminateProcess = {
                         finishAndRemoveTask()
                     }
@@ -173,41 +185,14 @@ open class StubActivity : ComponentActivity() {
         }
     }
 
-    private fun launchTargetOrBridge(targetPkg: String) {
-        try {
-            val launchIntent = packageManager.getLaunchIntentForPackage(targetPkg)
-            if (launchIntent != null) {
-                launchIntent.addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_MULTIPLE_TASK
-                )
-                startActivity(launchIntent)
-                return
-            }
-            // 兜底：通过 MAIN + LAUNCHER 查找到目标 Activity 直接拉起
-            val queryIntent = Intent(Intent.ACTION_MAIN, null).apply {
-                addCategory(Intent.CATEGORY_LAUNCHER)
-                setPackage(targetPkg)
-            }
-            val resolveInfo = packageManager.queryIntentActivities(queryIntent, 0).firstOrNull()
-            if (resolveInfo != null) {
-                val explicitIntent = Intent(Intent.ACTION_MAIN).apply {
-                    addCategory(Intent.CATEGORY_LAUNCHER)
-                    setClassName(resolveInfo.activityInfo.packageName, resolveInfo.activityInfo.name)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-                }
-                startActivity(explicitIntent)
-            }
-        } catch (_: Exception) {
-        }
-    }
-
     @Composable
     private fun CleanCloneContainerScreen(
         instance: CloneInstance,
-        onInvokeTargetWindow: () -> Unit,
         onTerminateProcess: () -> Unit
     ) {
+        val scope = rememberCoroutineScope()
+        val lifecycleOwner = LocalLifecycleOwner.current
+
         val appIcon = remember(instance.packageName) {
             try {
                 packageManager.getApplicationIcon(instance.packageName)
@@ -215,13 +200,81 @@ open class StubActivity : ComponentActivity() {
                 null
             }
         }
-        var autoLaunched by remember { mutableStateOf(false) }
 
-        // 进入分身容器后自动无缝唤起目标应用
+        var isBuilding by remember { mutableStateOf(false) }
+        var statusMessage by remember { mutableStateOf("正在准备独立账号运行环境...") }
+        var cachedApkFile by remember { mutableStateOf<File?>(null) }
+        var waitingForUnknownSourcesPermission by remember { mutableStateOf(false) }
+
+        fun buildAndInstallClone() {
+            if (isBuilding) return
+            if (ApkCloneEngine.isCloneInstalled(this@StubActivity, instance)) {
+                ApkCloneEngine.launchInstalledClone(this@StubActivity, instance)
+                finish()
+                return
+            }
+
+            scope.launch {
+                isBuilding = true
+                statusMessage = "正在为「${instance.customLabel}」构建独立账号隔离空间..."
+                val result = withContext(Dispatchers.IO) {
+                    ApkCloneEngine.buildSignedCloneApk(
+                        context = this@StubActivity,
+                        instance = instance,
+                        onProgress = { msg ->
+                            statusMessage = msg
+                        }
+                    )
+                }
+                isBuilding = false
+
+                result.onSuccess { apkFile ->
+                    cachedApkFile = apkFile
+                    if (!ApkCloneEngine.canRequestPackageInstalls(this@StubActivity)) {
+                        waitingForUnknownSourcesPermission = true
+                        statusMessage = "请先在系统设置中开启「允许安装未知应用」权限以完成分身部署"
+                        Toast.makeText(
+                            this@StubActivity,
+                            "请开启「允许安装应用」权限后返回，系统将自动安装独立分身",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        startActivity(ApkCloneEngine.openManageUnknownAppSourcesIntent(this@StubActivity))
+                    } else {
+                        statusMessage = "独立分身构建完成，请点击系统弹窗中的「安装」以激活独立账号空间"
+                        ApkCloneEngine.requestInstallCloneApk(this@StubActivity, apkFile)
+                    }
+                }.onFailure { err ->
+                    statusMessage = "分身构建失败：${err.message ?: "请重试"}"
+                }
+            }
+        }
+
+        // 监听返回前台事件：若用户刚刚在系统安装器中完成了分身安装，立即自动启动该独立分身
+        DisposableEffect(lifecycleOwner) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    if (ApkCloneEngine.isCloneInstalled(this@StubActivity, instance)) {
+                        ApkCloneEngine.launchInstalledClone(this@StubActivity, instance)
+                        finish()
+                    } else if (waitingForUnknownSourcesPermission &&
+                        ApkCloneEngine.canRequestPackageInstalls(this@StubActivity)
+                    ) {
+                        waitingForUnknownSourcesPermission = false
+                        cachedApkFile?.let { apk ->
+                            statusMessage = "正在拉起系统安装器激活「${instance.customLabel}」..."
+                            ApkCloneEngine.requestInstallCloneApk(this@StubActivity, apk)
+                        }
+                    }
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
+            }
+        }
+
         LaunchedEffect(instance.id) {
-            delay(350)
-            autoLaunched = true
-            onInvokeTargetWindow()
+            buildAndInstallClone()
         }
 
         Surface(
@@ -314,7 +367,7 @@ open class StubActivity : ComponentActivity() {
                             )
                             Spacer(modifier = Modifier.width(5.dp))
                             Text(
-                                text = "独立分身环境运行中",
+                                text = "独立账号隔离容器 · 多开不串号",
                                 color = Color(0xFF10B981),
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium
@@ -323,21 +376,27 @@ open class StubActivity : ComponentActivity() {
 
                         Spacer(modifier = Modifier.height(20.dp))
 
-                        if (!autoLaunched) {
+                        if (isBuilding) {
                             CircularProgressIndicator(
                                 color = Color(0xFF10B981),
                                 strokeWidth = 3.dp,
-                                modifier = Modifier.size(28.dp)
+                                modifier = Modifier.size(32.dp)
                             )
-                            Spacer(modifier = Modifier.height(8.dp))
+                            Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                text = "正在启动 ${instance.appName}...",
+                                text = statusMessage,
                                 color = Color(0xFF94A3B8),
                                 fontSize = 12.sp
                             )
                         } else {
+                            Text(
+                                text = statusMessage,
+                                color = Color(0xFFCBD5E1),
+                                fontSize = 12.sp
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
                             Button(
-                                onClick = onInvokeTargetWindow,
+                                onClick = { buildAndInstallClone() },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp),
@@ -347,7 +406,7 @@ open class StubActivity : ComponentActivity() {
                                 Icon(imageVector = Icons.Default.PlayArrow, contentDescription = null)
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "进入 ${instance.customLabel}",
+                                    text = "立即激活并启动 ${instance.customLabel}",
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -364,7 +423,7 @@ open class StubActivity : ComponentActivity() {
                         .height(46.dp),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Text(text = "关闭当前分身并返回灵境矩阵", color = Color(0xFFCBD5E1))
+                    Text(text = "返回灵境矩阵", color = Color(0xFFCBD5E1))
                 }
             }
         }

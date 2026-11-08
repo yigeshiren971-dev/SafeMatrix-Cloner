@@ -10,6 +10,10 @@
     <!-- 国产 ROM (小米 HyperOS/MIUI、vivo OriginOS、OPPO ColorOS、荣耀等) 读取应用列表动态权限 -->
     <uses-permission android:name="com.android.permission.GET_INSTALLED_APPS" />
 
+    <!-- 安装与管理独立包名隔离分身 APK 权限 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+
     <!-- 创建分身桌面快捷方式 -->
     <uses-permission android:name="com.android.launcher.permission.INSTALL_SHORTCUT" />
     <uses-permission android:name="com.android.launcher.permission.UNINSTALL_SHORTCUT" />
@@ -80,6 +84,17 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <!-- 独立分身 APK 安装包安全共享 FileProvider -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!-- 多开守护与跨进程管理服务 -->
         <service

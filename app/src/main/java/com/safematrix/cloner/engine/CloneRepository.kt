@@ -15,6 +15,7 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Process
+import com.safematrix.cloner.engine.apkcloner.ApkCloneEngine
 import com.safematrix.cloner.engine.stub.ShortcutProxyActivity
 import com.safematrix.cloner.model.AntiBanConfig
 import com.safematrix.cloner.model.CloneInstance
@@ -181,6 +182,8 @@ class CloneRepository(private val context: Context) {
 
         for ((pkgName, appInfo) in discoveredApps) {
             if (pkgName == context.packageName) continue
+            // 排除由灵境矩阵生成的独立分身包（*.ljm1, *.ljm2 等），避免分身包重复出现在源应用列表中
+            if (ApkCloneEngine.isLingJingClonePackage(pkgName)) continue
             // 排除纯无界面的系统底层覆盖层组件
             if (pkgName.startsWith("com.android.internal.") ||
                 pkgName.startsWith("android.auto_generated_")
@@ -355,6 +358,8 @@ class CloneRepository(private val context: Context) {
 
     /**
      * 启动指定的多开分身实例
+     * 若该分身对应的独立隔离包 (<origPkg>.ljm<index>) 已安装，直接唤醒该独立包；
+     * 否则进入独立分身容器进行一键激活或隔离运行，绝不直接调用未隔离的原宿主应用。
      */
     fun launchClone(instance: CloneInstance): Result<String> {
         val all = loadCloneInstances().map {
@@ -365,6 +370,10 @@ class CloneRepository(private val context: Context) {
             }
         }
         saveCloneInstances(all)
+
+        if (ApkCloneEngine.isCloneInstalled(context, instance)) {
+            return ApkCloneEngine.launchInstalledClone(context, instance)
+        }
 
         return when (instance.engineMode) {
             EngineMode.SYSTEM_NATIVE_PROFILE -> {
@@ -390,6 +399,11 @@ class CloneRepository(private val context: Context) {
             dataDir.deleteRecursively()
         }
         StealthSandboxEngine.ensureIsolatedDirectories(old.dataDirPath)
+
+        // 同步清理已缓存的分身安装包以便重新生成全新证书与身份
+        val clonePkg = ApkCloneEngine.getClonePackageName(old.packageName, old.instanceIndex)
+        File(context.cacheDir, "clones_apk/${clonePkg}.apk").delete()
+        File(context.cacheDir, "clones_apk/${clonePkg}_unsigned.apk").delete()
 
         val newIdentity = DeviceIdentityGenerator.generateProfile(
             packageName = old.packageName,
@@ -445,7 +459,7 @@ class CloneRepository(private val context: Context) {
     }
 
     /**
-     * 删除指定分身并清理数据目录
+     * 删除指定分身并清理数据目录（如已安装独立分身包则同步唤起卸载）
      */
     fun deleteCloneInstance(cloneId: String) {
         val list = loadCloneInstances().toMutableList()
@@ -453,6 +467,12 @@ class CloneRepository(private val context: Context) {
         if (target != null) {
             forceStopClone(target)
             File(target.dataDirPath).deleteRecursively()
+            val clonePkg = ApkCloneEngine.getClonePackageName(target.packageName, target.instanceIndex)
+            File(context.cacheDir, "clones_apk/${clonePkg}.apk").delete()
+            File(context.cacheDir, "clones_apk/${clonePkg}_unsigned.apk").delete()
+            if (ApkCloneEngine.isCloneInstalled(context, target)) {
+                ApkCloneEngine.requestUninstallClonePackage(context, target)
+            }
             list.removeAll { it.id == cloneId }
             saveCloneInstances(list)
         }
