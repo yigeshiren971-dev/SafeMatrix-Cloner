@@ -94,7 +94,8 @@ object AxmlManifestPatcher {
         newPkg: String,
         cloneLabel: String,
         cloneSuffix: String,
-        origResources: Resources? = null
+        origResources: Resources? = null,
+        knownProviderAuthorities: Map<String, String> = emptyMap()
     ): ManifestPatchResult {
         val buf = ByteBuffer.wrap(rawAxml).order(ByteOrder.LITTLE_ENDIAN)
         if (rawAxml.size < 8 || (buf.getShort(0).toInt() and 0xFFFF) != RES_XML_TYPE) {
@@ -249,6 +250,31 @@ object AxmlManifestPatcher {
                     applicationFactoryInsertIndex = attrCount
                 }
 
+                var currentProviderClassName = ""
+                if (tagName == "provider") {
+                    for (i in 0 until attrCount) {
+                        val aOff = attrBase + i * attrSize
+                        if (aOff + 20 > offset + chunkSize) break
+                        val nameIdx = buf.getInt(aOff + 4)
+                        val rawValIdx = buf.getInt(aOff + 8)
+                        val attrName = getStringSafe(nameIdx)
+                        val attrResId = getAttrResId(nameIdx)
+                        val dataType = buf.get(aOff + 15).toInt() and 0xFF
+                        val data = buf.getInt(aOff + 16)
+                        if (attrResId == ATTR_NAME || attrName == "name") {
+                            val rawCls = when {
+                                dataType == TYPE_STRING -> getStringSafe(data)
+                                rawValIdx >= 0 -> getStringSafe(rawValIdx)
+                                else -> ""
+                            }
+                            if (rawCls.isNotBlank()) {
+                                currentProviderClassName = expandClassName(rawCls, detectedOrigPkg)
+                            }
+                            break
+                        }
+                    }
+                }
+
                 var isVendingSplitsRequiredMeta = false
                 var metaValueAttrOffset = -1
 
@@ -365,12 +391,20 @@ object AxmlManifestPatcher {
                                 }
                                 attrResId == ATTR_PROCESS || attrName == "process" -> {
                                     if (strVal.isNotBlank()) {
-                                        setAttrString(rewriteProcessName(strVal, detectedOrigPkg, newPkg))
+                                        setAttrString(rewriteProcessName(strVal, detectedOrigPkg, newPkg, cloneSuffix))
                                     }
                                 }
                                 attrResId == ATTR_TASK_AFFINITY || attrName == "taskAffinity" -> {
-                                    if (tagName == "application" || strVal.startsWith(detectedOrigPkg)) {
-                                        setAttrString(newPkg)
+                                    when {
+                                        strVal.startsWith(detectedOrigPkg) -> {
+                                            setAttrString(newPkg + strVal.removePrefix(detectedOrigPkg))
+                                        }
+                                        tagName == "application" -> {
+                                            setAttrString(newPkg)
+                                        }
+                                        strVal.isNotBlank() -> {
+                                            setAttrString("$strVal.$cloneSuffix")
+                                        }
                                     }
                                 }
                                 attrResId == ATTR_PERMISSION || attrName == "permission" ||
@@ -409,15 +443,20 @@ object AxmlManifestPatcher {
                                 }
                                 // ContentProvider authorities 冲突隔离（防 INSTALL_FAILED_CONFLICTING_PROVIDER）
                                 tagName == "provider" && (attrResId == ATTR_AUTHORITIES || attrName == "authorities") -> {
+                                    val fromRes = if (strVal.isBlank() && dataType == TYPE_REFERENCE && origResources != null) {
+                                        try {
+                                            origResources.getString(data)
+                                        } catch (_: Throwable) {
+                                            ""
+                                        }
+                                    } else {
+                                        ""
+                                    }
                                     val resolvedAuth = when {
                                         strVal.isNotBlank() -> strVal
-                                        dataType == TYPE_REFERENCE && origResources != null -> {
-                                            try {
-                                                origResources.getString(data)
-                                            } catch (_: Throwable) {
-                                                ""
-                                            }
-                                        }
+                                        fromRes.isNotBlank() -> fromRes
+                                        currentProviderClassName.isNotBlank() ->
+                                            knownProviderAuthorities[currentProviderClassName].orEmpty()
                                         else -> ""
                                     }
                                     val newAuthorities = if (resolvedAuth.isNotBlank()) {
@@ -598,10 +637,16 @@ object AxmlManifestPatcher {
         }
     }
 
-    private fun rewriteProcessName(proc: String, origPkg: String, newPkg: String): String {
+    private fun rewriteProcessName(
+        proc: String,
+        origPkg: String,
+        newPkg: String,
+        cloneSuffix: String
+    ): String {
         return when {
+            proc.startsWith(":") -> proc
             proc.startsWith(origPkg) -> newPkg + proc.removePrefix(origPkg)
-            else -> proc
+            else -> "$proc.$cloneSuffix"
         }
     }
 

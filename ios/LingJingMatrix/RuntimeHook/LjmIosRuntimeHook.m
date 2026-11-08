@@ -9,6 +9,8 @@ static NSUUID *(*sOrigIdentifierForVendorIMP)(id, SEL) = NULL;
 static NSString *(*sOrigBundleIdentifierIMP)(id, SEL) = NULL;
 static id (*sOrigObjectForInfoKeyIMP)(id, SEL, NSString *) = NULL;
 static NSDictionary *(*sOrigInfoDictionaryIMP)(id, SEL) = NULL;
+static NSURL *(*sOrigContainerURLForAppGroupIMP)(id, SEL, NSString *) = NULL;
+static id (*sOrigUserDefaultsInitWithSuiteIMP)(id, SEL, NSString *) = NULL;
 
 static NSUUID *ljm_hooked_identifierForVendor(id self, SEL _cmd) {
     if (sVirtualVendorUUID != nil) {
@@ -41,6 +43,32 @@ static NSDictionary *ljm_hooked_infoDictionary(id self, SEL _cmd) {
     return orig;
 }
 
+static NSURL *ljm_hooked_containerURLForAppGroup(id self, SEL _cmd, NSString *groupIdentifier) {
+    NSString *home = NSHomeDirectory();
+    if (home.length > 0 && groupIdentifier != nil && groupIdentifier.length > 0) {
+        NSString *safeGroup = [[groupIdentifier componentsSeparatedByCharactersInSet:
+            [[NSCharacterSet alphanumericCharacterSet] invertedSet]] componentsJoinedByString:@"_"];
+        NSString *groupDir = [[home stringByAppendingPathComponent:@"Library/LjmAppGroups"]
+            stringByAppendingPathComponent:safeGroup];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:groupDir]) {
+            [fm createDirectoryAtPath:groupDir withIntermediateDirectories:YES attributes:nil error:nil];
+        }
+        return [NSURL fileURLWithPath:groupDir isDirectory:YES];
+    }
+    return sOrigContainerURLForAppGroupIMP ? sOrigContainerURLForAppGroupIMP(self, _cmd, groupIdentifier) : nil;
+}
+
+static id ljm_hooked_userDefaultsInitWithSuiteName(id self, SEL _cmd, NSString *suitename) {
+    if (suitename != nil && suitename.length > 0) {
+        NSString *isolatedSuite = [NSString stringWithFormat:@"ljm.suite.%@", suitename];
+        if (sOrigUserDefaultsInitWithSuiteIMP != NULL) {
+            return sOrigUserDefaultsInitWithSuiteIMP(self, _cmd, isolatedSuite);
+        }
+    }
+    return sOrigUserDefaultsInitWithSuiteIMP ? sOrigUserDefaultsInitWithSuiteIMP(self, _cmd, suitename) : nil;
+}
+
 static void ljm_heal_ios_sandbox_directories(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *home = NSHomeDirectory();
@@ -52,6 +80,7 @@ static void ljm_heal_ios_sandbox_directories(void) {
         [home stringByAppendingPathComponent:@"Library/Caches"],
         [home stringByAppendingPathComponent:@"Library/Preferences"],
         [home stringByAppendingPathComponent:@"Library/Application Support"],
+        [home stringByAppendingPathComponent:@"Library/LjmAppGroups"],
         [home stringByAppendingPathComponent:@"tmp"]
     ];
     for (NSString *dir in requiredDirs) {
@@ -60,7 +89,7 @@ static void ljm_heal_ios_sandbox_directories(void) {
         }
     }
 
-    NSString *marker = [home stringByAppendingPathComponent:@"Documents/.ljm_v106_healed"];
+    NSString *marker = [home stringByAppendingPathComponent:@"Documents/.ljm_v108_healed"];
     if (![fm fileExistsAtPath:marker]) {
         NSString *cachesDir = [home stringByAppendingPathComponent:@"Library/Caches"];
         NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:cachesDir error:nil];
@@ -70,7 +99,7 @@ static void ljm_heal_ios_sandbox_directories(void) {
                 [fm removeItemAtPath:[cachesDir stringByAppendingPathComponent:item] error:nil];
             }
         }
-        [@"106" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"108" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
 }
 
@@ -125,6 +154,24 @@ static void ljm_ios_runtime_hook_init(void) {
             if (mVendor != NULL) {
                 sOrigIdentifierForVendorIMP = (NSUUID *(*)(id, SEL))method_getImplementation(mVendor);
                 method_setImplementation(mVendor, (IMP)ljm_hooked_identifierForVendor);
+            }
+        }
+
+        Class nsFileManagerCls = [NSFileManager class];
+        if (nsFileManagerCls != Nil) {
+            Method mGroup = class_getInstanceMethod(nsFileManagerCls, @selector(containerURLForSecurityApplicationGroupIdentifier:));
+            if (mGroup != NULL) {
+                sOrigContainerURLForAppGroupIMP = (NSURL *(*)(id, SEL, NSString *))method_getImplementation(mGroup);
+                method_setImplementation(mGroup, (IMP)ljm_hooked_containerURLForAppGroup);
+            }
+        }
+
+        Class nsUserDefaultsCls = [NSUserDefaults class];
+        if (nsUserDefaultsCls != Nil) {
+            Method mSuite = class_getInstanceMethod(nsUserDefaultsCls, @selector(initWithSuiteName:));
+            if (mSuite != NULL) {
+                sOrigUserDefaultsInitWithSuiteIMP = (id (*)(id, SEL, NSString *))method_getImplementation(mSuite);
+                method_setImplementation(mSuite, (IMP)ljm_hooked_userDefaultsInitWithSuiteName);
             }
         }
     }

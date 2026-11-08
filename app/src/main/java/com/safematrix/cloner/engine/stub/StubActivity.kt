@@ -144,21 +144,10 @@ open class StubActivity : ComponentActivity() {
             isRunning = true
         )
 
-        val repo = CloneRepository(this)
-        val antiBanConfig = repo.loadAntiBanConfig()
-
-        // 后台静默挂载全套隔离与防封运行时（不对用户展示任何原理细节）
         try {
-            StealthSandboxEngine.initializeSandboxProcessRuntime(
-                sandboxContext = this,
-                instance = instance,
-                config = antiBanConfig
-            )
-        } catch (_: Exception) {
-        }
-
-        try {
-            val markerFile = File(File(dataDir, "files"), "instance_session.lock")
+            val filesDir = File(dataDir, "files")
+            if (!filesDir.exists()) filesDir.mkdirs()
+            val markerFile = File(filesDir, "instance_session.lock")
             markerFile.writeText("Clone=$customLabel\nPID=${Process.myPid()}\n")
         } catch (_: Exception) {
         }
@@ -240,8 +229,12 @@ open class StubActivity : ComponentActivity() {
                         ).show()
                         startActivity(ApkCloneEngine.openManageUnknownAppSourcesIntent(this@StubActivity))
                     } else {
-                        statusMessage = "独立分身构建完成，请点击系统弹窗中的「安装」以激活独立账号空间"
-                        ApkCloneEngine.requestInstallCloneApk(this@StubActivity, apkFile)
+                        val started = ApkCloneEngine.requestInstallCloneApk(this@StubActivity, apkFile)
+                        statusMessage = if (started.isSuccess) {
+                            "独立分身构建完成，请点击系统弹窗中的「安装」以激活独立账号空间"
+                        } else {
+                            "调起系统安装器受阻，请点击下方「立即安装并激活独立分身」重试"
+                        }
                     }
                 }.onFailure { err ->
                     statusMessage = "分身构建失败：${err.message ?: "请重试"}"

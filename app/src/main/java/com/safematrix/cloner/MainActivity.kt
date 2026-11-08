@@ -378,7 +378,7 @@ fun LingJingMainScreen() {
                                     shape = RoundedCornerShape(6.dp)
                                 ) {
                                     Text(
-                                        text = "v1.6.0",
+                                        text = "v1.8.0",
                                         color = Color(0xFF10B981),
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
@@ -890,7 +890,7 @@ fun CloneGridCard(
                         Text(
                             text = when {
                                 isCloneInstalled -> "独立账号就绪"
-                                isLegacyInstalled -> "待升级修复网络"
+                                isLegacyInstalled -> "待升级修复卡死"
                                 else -> "待安装激活"
                             },
                             fontSize = 10.sp,

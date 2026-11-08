@@ -37,7 +37,7 @@ import java.util.zip.ZipOutputStream
  */
 object ApkCloneEngine {
 
-    private const val ENGINE_PATCH_VERSION = 106
+    private const val ENGINE_PATCH_VERSION = 108
     private const val RUNTIME_HOOK_ASSET_NAME = "ljm_runtime_hook.dex"
     private const val CLONE_CONFIG_ENTRY_NAME = "assets/ljm_clone_config.properties"
 
@@ -103,6 +103,18 @@ object ApkCloneEngine {
                 @Suppress("DEPRECATION")
                 pm.getApplicationInfo(clonePkg, 0)
             }
+            // 优先通过 PackageManager.getResourcesForApplication 读取 assets 配置，兼容 Android 14/15 APK 路径访问限制
+            try {
+                val res = pm.getResourcesForApplication(appInfo)
+                res.assets.open("ljm_clone_config.properties").use { stream ->
+                    val props = Properties()
+                    props.load(stream)
+                    val ver = props.getProperty("engineVersion", "0").toIntOrNull() ?: 0
+                    return ver >= ENGINE_PATCH_VERSION
+                }
+            } catch (_: Throwable) {
+            }
+
             val apkPath = appInfo.sourceDir ?: return false
             val apkFile = File(apkPath)
             if (!apkFile.exists()) return false
@@ -121,37 +133,57 @@ object ApkCloneEngine {
     /**
      * 直接启动已安装的独立分身包（绝不启动原版宿主应用，彻底保证账号隔离）
      */
+    @Suppress("DEPRECATION")
     fun launchInstalledClone(context: Context, instance: CloneInstance): Result<String> {
         val clonePkg = getClonePackageName(instance.packageName, instance.instanceIndex)
         val pm = context.packageManager
 
         return try {
             val launchIntent = pm.getLaunchIntentForPackage(clonePkg) ?: run {
-                val query = Intent(Intent.ACTION_MAIN, null).apply {
+                val queryLauncher = Intent(Intent.ACTION_MAIN, null).apply {
                     addCategory(Intent.CATEGORY_LAUNCHER)
                     setPackage(clonePkg)
                 }
-                val resolve = pm.queryIntentActivities(query, 0).firstOrNull()
+                val resolve = pm.queryIntentActivities(queryLauncher, 0).firstOrNull()
+                    ?: pm.queryIntentActivities(queryLauncher, PackageManager.MATCH_ALL).firstOrNull()
                 resolve?.let {
                     Intent(Intent.ACTION_MAIN).apply {
                         addCategory(Intent.CATEGORY_LAUNCHER)
-                        setClassName(it.activityInfo.packageName, it.activityInfo.name)
+                        setClassName(clonePkg, it.activityInfo.name)
                     }
                 }
             } ?: run {
-                val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    pm.getPackageInfo(
-                        clonePkg,
-                        PackageManager.PackageInfoFlags.of(PackageManager.GET_ACTIVITIES.toLong())
-                    )
-                } else {
-                    @Suppress("DEPRECATION")
-                    pm.getPackageInfo(clonePkg, PackageManager.GET_ACTIVITIES)
+                val queryInfo = Intent(Intent.ACTION_MAIN, null).apply {
+                    addCategory(Intent.CATEGORY_INFO)
+                    setPackage(clonePkg)
                 }
-                val firstAct = pkgInfo.activities?.firstOrNull()
-                firstAct?.let {
-                    Intent().apply {
-                        setClassName(clonePkg, it.name)
+                val resolve = pm.queryIntentActivities(queryInfo, 0).firstOrNull()
+                resolve?.let {
+                    Intent(Intent.ACTION_MAIN).apply {
+                        addCategory(Intent.CATEGORY_INFO)
+                        setClassName(clonePkg, it.activityInfo.name)
+                    }
+                }
+            } ?: run {
+                // 从原版宿主包查询真正的 Launcher Activity 类名，并映射到分身包名（避免误取第一个内部 SDK Activity 导致白屏/卡死）
+                val origLaunch = pm.getLaunchIntentForPackage(instance.packageName)
+                val origComp = origLaunch?.component
+                if (origComp != null && origComp.className.isNotEmpty()) {
+                    Intent(Intent.ACTION_MAIN).apply {
+                        addCategory(Intent.CATEGORY_LAUNCHER)
+                        setClassName(clonePkg, origComp.className)
+                    }
+                } else {
+                    null
+                }
+            } ?: run {
+                val queryMain = Intent(Intent.ACTION_MAIN, null).apply {
+                    setPackage(clonePkg)
+                }
+                val resolve = pm.queryIntentActivities(queryMain, 0).firstOrNull()
+                resolve?.let {
+                    Intent(Intent.ACTION_MAIN).apply {
+                        setClassName(clonePkg, it.activityInfo.name)
                     }
                 }
             }
@@ -200,10 +232,10 @@ object ApkCloneEngine {
             val outDir = File(context.cacheDir, "clones_apk").apply { mkdirs() }
             // 清理旧版本引擎生成的缓存 APK
             File(outDir, "${clonePkg}.apk").delete()
-            File(outDir, "${clonePkg}_v104.apk").delete()
-            File(outDir, "${clonePkg}_v104_unsigned.apk").delete()
-            File(outDir, "${clonePkg}_v105.apk").delete()
-            File(outDir, "${clonePkg}_v105_unsigned.apk").delete()
+            for (oldVer in 104..107) {
+                File(outDir, "${clonePkg}_v${oldVer}.apk").delete()
+                File(outDir, "${clonePkg}_v${oldVer}_unsigned.apk").delete()
+            }
             val unsignedApkFile = File(outDir, "${clonePkg}_v${ENGINE_PATCH_VERSION}_unsigned.apk")
             val signedApkFile = File(outDir, "${clonePkg}_v${ENGINE_PATCH_VERSION}.apk")
 
@@ -220,6 +252,7 @@ object ApkCloneEngine {
                 null
             }
 
+            val knownProviderAuthorities = extractKnownProviderAuthorities(pm, origPkg)
             val origSigHex = extractOriginalSignaturesHex(pm, origPkg, baseApkFile)
 
             // 收集 base.apk 以及所有 split APKs（如 split_config.arm64_v8a.apk）
@@ -247,6 +280,7 @@ object ApkCloneEngine {
                 instanceIndex = instance.instanceIndex,
                 origSigHex = origSigHex,
                 origResources = origResources,
+                knownProviderAuthorities = knownProviderAuthorities,
                 onProgress = onProgress
             )
 
@@ -265,31 +299,17 @@ object ApkCloneEngine {
                 listOf(creds.certificate)
             ).build()
 
-            try {
-                // 使用 V2 + V3 签名并保留 base.apk 原有的 META-INF/*.RSA 官方证书文件，
-                // 使 Native 安全库 (如 libsgmain.so) 直接从 APK ZIP 中读取 META-INF/*.RSA 时 100% 拿到官方原版证书！
-                ApkSigner.Builder(listOf(signerConfig))
-                    .setInputApk(unsignedApkFile)
-                    .setOutputApk(signedApkFile)
-                    .setMinSdkVersion(26)
-                    .setV1SigningEnabled(false)
-                    .setV2SigningEnabled(true)
-                    .setV3SigningEnabled(true)
-                    .setOtherSignersSignaturesPreserved(true)
-                    .build()
-                    .sign()
-            } catch (_: Throwable) {
-                if (signedApkFile.exists()) signedApkFile.delete()
-                ApkSigner.Builder(listOf(signerConfig))
-                    .setInputApk(unsignedApkFile)
-                    .setOutputApk(signedApkFile)
-                    .setMinSdkVersion(26)
-                    .setV1SigningEnabled(true)
-                    .setV2SigningEnabled(true)
-                    .setV3SigningEnabled(true)
-                    .build()
-                    .sign()
-            }
+            // 统一启用 V1 + V2 + V3 完整重签名，确保 JarFile / JarVerifier 校验 META-INF/MANIFEST.MF 摘要 100% 合法，
+            // 杜绝因残留旧 MANIFEST.MF 触发 SecurityException: SHA-256 digest error for AndroidManifest.xml 导致卡在启动页。
+            ApkSigner.Builder(listOf(signerConfig))
+                .setInputApk(unsignedApkFile)
+                .setOutputApk(signedApkFile)
+                .setMinSdkVersion(26)
+                .setV1SigningEnabled(true)
+                .setV2SigningEnabled(true)
+                .setV3SigningEnabled(true)
+                .build()
+                .sign()
 
             unsignedApkFile.delete()
             Result.success(signedApkFile)
@@ -430,6 +450,28 @@ object ApkCloneEngine {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun extractKnownProviderAuthorities(pm: PackageManager, origPkg: String): Map<String, String> {
+        val result = HashMap<String, String>()
+        try {
+            val flags = PackageManager.GET_PROVIDERS or PackageManager.MATCH_DISABLED_COMPONENTS
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(origPkg, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                pm.getPackageInfo(origPkg, flags)
+            }
+            pkgInfo?.providers?.forEach { pi ->
+                val clsName = pi?.name?.trim().orEmpty()
+                val auth = pi?.authority?.trim().orEmpty()
+                if (clsName.isNotEmpty() && auth.isNotEmpty()) {
+                    result[clsName] = auth
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return result
+    }
+
     private fun buildPatchedUnsignedApk(
         context: Context,
         sourceApks: List<File>,
@@ -442,6 +484,7 @@ object ApkCloneEngine {
         instanceIndex: Int,
         origSigHex: String,
         origResources: android.content.res.Resources?,
+        knownProviderAuthorities: Map<String, String>,
         onProgress: ((String) -> Unit)?
     ) {
         val writtenEntries = HashSet<String>()
@@ -463,14 +506,9 @@ object ApkCloneEngine {
                             val entry = entries.nextElement()
                             var name = entry.name
 
-                            // 跳过旧配置文件；对于 Split APK 跳过其 META-INF 签名块，但保留 base.apk 的官方 META-INF/*.RSA 证书供 Native 校验
-                            if (name == CLONE_CONFIG_ENTRY_NAME) {
+                            // 跳过旧配置文件与所有源 APK 的旧 META-INF 签名块（由 ApkSigner 重新生成完整合法的 V1/V2/V3 签名）
+                            if (name == CLONE_CONFIG_ENTRY_NAME || isSignatureMetadataEntry(name)) {
                                 continue
-                            }
-                            if (isSignatureMetadataEntry(name)) {
-                                if (!isBaseApk || name.uppercase().startsWith("META-INF/STAMP-CERT")) {
-                                    continue
-                                }
                             }
 
                             // Split APK 中的 AndroidManifest.xml 和 resources.arsc 不覆盖 base.apk
@@ -505,7 +543,8 @@ object ApkCloneEngine {
                                         newPkg = newPkg,
                                         cloneLabel = cloneLabel,
                                         cloneSuffix = cloneSuffix,
-                                        origResources = origResources
+                                        origResources = origResources,
+                                        knownProviderAuthorities = knownProviderAuthorities
                                     )
                                     manifestPatchResult = patchRes
                                     val newEntry = ZipEntry(name).apply {
@@ -531,17 +570,36 @@ object ApkCloneEngine {
                                 }
 
                                 else -> {
-                                    val newEntry = ZipEntry(name).apply {
-                                        method = ZipEntry.DEFLATED
-                                    }
-                                    zos.putNextEntry(newEntry)
-                                    BufferedInputStream(zip.getInputStream(entry)).use { input ->
-                                        var read: Int
-                                        while (input.read(buffer).also { read = it } != -1) {
-                                            zos.write(buffer, 0, read)
+                                    // 对源 APK 中原本以 ZipEntry.STORED（未压缩）存储的 assets/** 与 res/** 文件（如 yw_1222、启动页音视频、Flutter/Web 资源），
+                                    // 严格保持 STORED + 4 字节对齐，确保 AssetManager.openFd() / Resources.openRawResourceFd() 100% 可用！
+                                    val keepStored = !entry.isDirectory &&
+                                        entry.method == ZipEntry.STORED &&
+                                        !name.startsWith("lib/") &&
+                                        dexMatch == null &&
+                                        entry.size in 0..(64L * 1024 * 1024)
+
+                                    if (keepStored) {
+                                        val rawData = zip.getInputStream(entry).use { it.readBytes() }
+                                        writeAlignedStoredEntry(
+                                            zos = zos,
+                                            countingOut = countingOut,
+                                            entryName = name,
+                                            data = rawData,
+                                            alignment = 4
+                                        )
+                                    } else {
+                                        val newEntry = ZipEntry(name).apply {
+                                            method = ZipEntry.DEFLATED
                                         }
+                                        zos.putNextEntry(newEntry)
+                                        BufferedInputStream(zip.getInputStream(entry)).use { input ->
+                                            var read: Int
+                                            while (input.read(buffer).also { read = it } != -1) {
+                                                zos.write(buffer, 0, read)
+                                            }
+                                        }
+                                        zos.closeEntry()
                                     }
-                                    zos.closeEntry()
                                 }
                             }
                         }
