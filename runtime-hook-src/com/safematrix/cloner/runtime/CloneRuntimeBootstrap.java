@@ -68,7 +68,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.6)
+ * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.7)
  *
  * 核心设计（「对内原包名 sOrigPkg + 对外分身包名 sClonePkg」双视图零冲突架构）：
  * 1. 应用层视图（Context.getPackageName / ApplicationInfo.packageName / PackageInfo.packageName /
@@ -87,7 +87,7 @@ import java.util.zip.ZipFile;
 public final class CloneRuntimeBootstrap {
 
     private static final String CONFIG_ASSET_PATH = "assets/ljm_clone_config.properties";
-    private static final String HEAL_MARKER_FILE = ".ljm_v115_healed";
+    private static final String HEAL_MARKER_FILE = ".ljm_v116_healed";
 
     private static final AtomicBoolean sHiddenApiBypassed = new AtomicBoolean(false);
     private static final AtomicBoolean sEarlyInited = new AtomicBoolean(false);
@@ -1077,6 +1077,7 @@ public final class CloneRuntimeBootstrap {
                     new File(dataDir, ".ljm_v112_healed").delete();
                     new File(dataDir, ".ljm_v113_healed").delete();
                     new File(dataDir, ".ljm_v114_healed").delete();
+                    new File(dataDir, ".ljm_v115_healed").delete();
                 } catch (Throwable ignored) {
                 }
                 clearDirectoryChildren(new File(dataDir, "app_SGLib"));
@@ -2682,6 +2683,7 @@ public final class CloneRuntimeBootstrap {
     }
 
     private static Object wrapPackageIdentityService(Class<?> iface, Object service) {
+        final boolean healthService = HEALTH_SERVICE_DESCRIPTOR.equals(iface.getName());
         return Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface},
                 (proxy, method, args) -> {
                     if (args != null) {
@@ -2693,6 +2695,15 @@ public final class CloneRuntimeBootstrap {
                                 ComponentName component = (ComponentName) arg;
                                 if (sOrigPkg.equals(component.getPackageName())) {
                                     args[i] = new ComponentName(sClonePkg, component.getClassName());
+                                }
+                            } else if (healthService && arg instanceof Bundle
+                                    && "getConnectionResult2".equals(method.getName())) {
+                                // 新版 SDK 将调用包名放在请求 Bundle 中；仅修改该接口的身份字段。
+                                Bundle request = (Bundle) arg;
+                                if (sOrigPkg.equals(request.getString("packageName"))) {
+                                    Bundle cloneRequest = new Bundle(request);
+                                    cloneRequest.putString("packageName", sClonePkg);
+                                    args[i] = cloneRequest;
                                 }
                             } else if (Build.VERSION.SDK_INT >= 31
                                     && arg instanceof android.content.AttributionSource) {

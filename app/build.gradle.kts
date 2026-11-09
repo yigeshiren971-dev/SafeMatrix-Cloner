@@ -14,8 +14,8 @@ android {
         applicationId = "com.safematrix.cloner"
         minSdk = 26
         targetSdk = 35
-        versionCode = 115
-        versionName = "1.9.6"
+        versionCode = 116
+        versionName = "1.9.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
