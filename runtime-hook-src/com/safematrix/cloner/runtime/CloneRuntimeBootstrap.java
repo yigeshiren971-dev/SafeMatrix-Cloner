@@ -6,6 +6,7 @@ import android.app.ActivityManager;
 import android.app.Application;
 import android.app.Instrumentation;
 import android.content.ComponentName;
+import android.content.ContentProvider;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.ContextWrapper;
@@ -21,6 +22,7 @@ import android.content.pm.ServiceInfo;
 import android.content.pm.Signature;
 import android.content.pm.SigningInfo;
 import android.net.Uri;
+import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -47,11 +49,13 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -63,7 +67,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.2)
+ * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.3)
  *
  * 核心设计（「对内原包名 sOrigPkg + 对外分身包名 sClonePkg」双视图零冲突架构）：
  * 1. 应用层视图（Context.getPackageName / ApplicationInfo.packageName / PackageInfo.packageName /
@@ -82,7 +86,7 @@ import java.util.zip.ZipFile;
 public final class CloneRuntimeBootstrap {
 
     private static final String CONFIG_ASSET_PATH = "assets/ljm_clone_config.properties";
-    private static final String HEAL_MARKER_FILE = ".ljm_v111_healed";
+    private static final String HEAL_MARKER_FILE = ".ljm_v112_healed";
 
     private static final AtomicBoolean sHiddenApiBypassed = new AtomicBoolean(false);
     private static final AtomicBoolean sEarlyInited = new AtomicBoolean(false);
@@ -101,12 +105,14 @@ public final class CloneRuntimeBootstrap {
     private static volatile Object sCachedActivityThread = null;
     private static volatile Object sCachedLoadedApk = null;
     private static volatile Field sCachedLoadedApkPkgField = null;
+    private static volatile Method sSetProviderAuthorities;
 
     private static volatile String sOrigPkg = "";
     private static volatile String sClonePkg = "";
     private static volatile String sCloneSuffix = "";
     private static volatile String sOrigSigHex = "";
     private static volatile String sOrigSourceDir = "";
+    private static volatile String sReadableOrigApkPath = "";
     private static volatile String sOrigNativeLibDir = "";
     private static volatile String sOrigAppComponentFactory = "";
     private static volatile String sVirtualAndroidId = "";
@@ -125,6 +131,8 @@ public final class CloneRuntimeBootstrap {
     private static final Map<String, String> sCloneToOrigPermission = new HashMap<>();
     private static final Map<ProviderInfo, String> sProviderCloneAuthorityMap =
             Collections.synchronizedMap(new WeakHashMap<ProviderInfo, String>());
+    private static final Set<ContentProvider> sBridgedProviders =
+            Collections.newSetFromMap(new WeakHashMap<ContentProvider, Boolean>());
     private static final Set<Context> sKnownContexts =
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Context, Boolean>()));
 
@@ -340,7 +348,6 @@ public final class CloneRuntimeBootstrap {
             if (activityThread != null) {
                 spoofProcessNameEarly(activityThread);
                 registerDualPackageKeysFromBoundApp(activityThread);
-                installInstrumentationHook(activityThread);
                 installActivityThreadHandlerObserver(activityThread);
                 fixAllKnownContextsAttribution(activityThread);
             }
@@ -428,7 +435,6 @@ public final class CloneRuntimeBootstrap {
             if (activityThread != null) {
                 fixAllKnownContextsAttribution(activityThread);
                 applyAppLayerPackageIdentity(activityThread);
-                installInstrumentationHook(activityThread);
                 installActivityThreadHandlerObserver(activityThread);
                 fixAllKnownContextsAttribution(activityThread);
             }
@@ -479,7 +485,8 @@ public final class CloneRuntimeBootstrap {
             }
             fixAllKnownContextsAttribution();
             // 由于 LjmAppComponentFactory.instantiateApplication 返回后 Instrumentation.newApplication 才会调用 app.attach(context)，
-            // 通过主线程队列首部回调确保在 Application.onCreate 及后续消息前 100% 完成 baseContext 与 Lifecycle 绑定
+            // 等当前应用绑定消息（含 attachBaseContext / onCreate）结束后再检查 Instrumentation，
+            // 让应用自己的启动框架先接管原生 Instrumentation。
             try {
                 Looper mainLooper = Looper.getMainLooper();
                 if (mainLooper != null) {
@@ -494,6 +501,7 @@ public final class CloneRuntimeBootstrap {
                                 fixAllKnownContextsAttribution();
                                 registerLocalProviderAliases();
                                 hookWindowSession();
+                                installInstrumentationHook(getActivityThread());
                             } catch (Throwable ignored) {
                             }
                         }
@@ -807,6 +815,8 @@ public final class CloneRuntimeBootstrap {
     private static void ensureSystemHooksInstalled() {
         if (!isConfigured()) return;
         if (sInstalled.compareAndSet(false, true)) {
+            cacheRuntimeIdentityMembers();
+            resolveReadableOriginalApkPath();
             captureRawPackageManager();
             initSignatures();
             disablePackageManagerCaches();
@@ -814,6 +824,7 @@ public final class CloneRuntimeBootstrap {
             hookEnvironmentUserEnvironment();
             hookPackageInfoCreator();
             hookPackageManager();
+            linkProviderWaitAliases();
             hookActivityManagerAndTaskManager();
             hookCommonSystemServices();
             hookSettingsProviderCaches();
@@ -827,6 +838,50 @@ public final class CloneRuntimeBootstrap {
             hookCommonSystemServices();
             hookSettingsProviderCaches();
             hookWindowSession();
+        }
+    }
+
+    private static void resolveReadableOriginalApkPath() {
+        // 闲鱼的签名组件会按 ApplicationInfo.sourceDir 读取 APK 本身，必须与返回的证书一致。
+        if (!"com.taobao.idlefish".equals(sOrigPkg) || sOrigSourceDir.isEmpty()) return;
+        try {
+            File original = new File(sOrigSourceDir);
+            if (!sOrigSourceDir.equals(sAppSourceDir) && original.isFile() && original.canRead()) {
+                sReadableOrigApkPath = sOrigSourceDir;
+            }
+        } catch (SecurityException ignored) {
+        }
+    }
+
+    private static void cacheRuntimeIdentityMembers() {
+        // 某些应用的 native SDK 会在启动中更新 Hidden API 豁免范围；在加载应用代码前缓存这些句柄。
+        try {
+            Class<?> context = Class.forName("android.app.ContextImpl");
+            findField(context, "mBasePackageName");
+            findField(context, "mOpPackageName");
+            findField(context, "mContentResolver");
+            if (Build.VERSION.SDK_INT >= 31) {
+                findField(context, "mAttributionSource");
+                Class<?> source = Class.forName("android.content.AttributionSource");
+                findField(source, "mAttributionSourceState");
+                findField(Class.forName("android.content.AttributionSourceState"), "packageName");
+            }
+        } catch (Throwable ignored) {
+        }
+        if (sOrigToCloneAuthority.isEmpty()) return;
+        try {
+            Class<?> record = Class.forName("android.app.ActivityThread$ProviderClientRecord");
+            findField(record, "mLocalProvider");
+            findField(record, "mNames");
+            Class<?> key = Class.forName("android.app.ActivityThread$ProviderKey");
+            findField(key, "authority");
+            findField(key, "userId");
+            Method method = ContentProvider.class.getDeclaredMethod("setAuthorities", String.class);
+            method.setAccessible(true);
+            sSetProviderAuthorities = method;
+            findField(ContentProvider.class, "mTransport");
+            findField(Class.forName("android.content.ContentProvider$Transport"), "mInterface");
+        } catch (Throwable ignored) {
         }
     }
 
@@ -1003,7 +1058,7 @@ public final class CloneRuntimeBootstrap {
             cleanSafeModeAndCrashMarkers(new File(dataDir, "shared_prefs"));
             cleanSafeModeAndCrashMarkers(new File(dataDir, "files"));
 
-            // 4. 首次运行 v111 引擎时，清理旧版留下的无线保镖与 MTOP 失败缓存
+            // 4. 首次运行 v112 引擎时，清理旧版留下的无线保镖与 MTOP 失败缓存
             File marker = new File(dataDir, HEAL_MARKER_FILE);
             if (!marker.exists()) {
                 try {
@@ -1013,6 +1068,7 @@ public final class CloneRuntimeBootstrap {
                     new File(dataDir, ".ljm_v108_healed").delete();
                     new File(dataDir, ".ljm_v109_healed").delete();
                     new File(dataDir, ".ljm_v110_healed").delete();
+                    new File(dataDir, ".ljm_v111_healed").delete();
                 } catch (Throwable ignored) {
                 }
                 clearDirectoryChildren(new File(dataDir, "app_SGLib"));
@@ -1234,6 +1290,15 @@ public final class CloneRuntimeBootstrap {
                 ApplicationInfo ai = (ApplicationInfo) appInfoField.get(loadedApk);
                 if (ai != null) {
                     patchApplicationInfo(ai);
+                    if (ai.uid == Process.myUid() && isSelfOrOrigPackage(ai.packageName)
+                            && !sReadableOrigApkPath.isEmpty() && !sReadableOrigApkPath.equals(ai.sourceDir)) {
+                        // 类加载器和 mResDir 已指向分身；让 APK 文件校验同时从元数据和 getPackageCodePath() 读取原包。
+                        ApplicationInfo view = new ApplicationInfo(ai);
+                        patchApplicationInfoApkMetadata(view);
+                        appInfoField.set(loadedApk, view);
+                        Field appDirField = findField(loadedApk.getClass(), "mAppDir");
+                        if (appDirField != null) appDirField.set(loadedApk, sReadableOrigApkPath);
+                    }
                 }
             }
         } catch (Throwable ignored) {
@@ -2125,7 +2190,12 @@ public final class CloneRuntimeBootstrap {
                 if (!"getPackageInfo".equals(m.getName())) continue;
                 Class<?>[] pTypes = m.getParameterTypes();
                 if (pTypes.length == 3 && pTypes[0] == String.class) {
-                    Object flagArg = (pTypes[1] == long.class) ? Long.valueOf(flags) : Integer.valueOf(flags);
+                    Object flagArg;
+                    if (pTypes[1] == long.class) {
+                        flagArg = Long.valueOf(flags);
+                    } else {
+                        flagArg = Integer.valueOf(flags);
+                    }
                     Object res = m.invoke(pmInterface, pkgName, flagArg, Process.myUid() / 100000);
                     if (res instanceof PackageInfo) {
                         return (PackageInfo) res;
@@ -2276,6 +2346,24 @@ public final class CloneRuntimeBootstrap {
         return pkg.equals(sOrigPkg) || pkg.equals(sClonePkg);
     }
 
+    private static boolean hasOriginalSigningCertificate(Signature[] signatures, byte[] certificate,
+                                                         int inputType) {
+        try {
+            if (inputType != PackageManager.CERT_INPUT_RAW_X509
+                    && inputType != PackageManager.CERT_INPUT_SHA256) return false;
+            MessageDigest sha256 = inputType == PackageManager.CERT_INPUT_SHA256
+                    ? MessageDigest.getInstance("SHA-256") : null;
+            for (Signature signature : signatures) {
+                byte[] encoded = signature.toByteArray();
+                if (MessageDigest.isEqual(certificate, sha256 == null ? encoded : sha256.digest(encoded))) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
     private static boolean isAlreadyClonePrefixed(String str) {
         if (str == null || sClonePkg == null || sClonePkg.isEmpty()) return false;
         return str.equals(sClonePkg)
@@ -2403,53 +2491,103 @@ public final class CloneRuntimeBootstrap {
         } catch (Throwable ignored) {
         }
 
-        // Hook StorageManager.sStorageManager (IStorageManager / IMountService)
-        // 彻底拦截微信/QQ 等在 <clinit> 早期调用 Environment.getExternalStorageDirectory() -> StorageManager.getVolumeList()
-        // 时传入 sOrigPkg 导致的 SecurityException: callingPackage does not match UID！
+        // 新版 StorageManager 的卷列表查询直接从 ServiceManager 取 mount Binder。
+        // ConnectivityManager 也可能在 Service.onCreate 中使用尚未修正的 Context。
+        hookServiceBinder("mount", "android.os.storage.IStorageManager");
+        hookServiceBinder(Context.CONNECTIVITY_SERVICE, "android.net.IConnectivityManager");
+
+        // 兼容在挂钩之前已经缓存了 IStorageManager 的系统版本。
         try {
             Class<?> smClass = Class.forName("android.os.storage.StorageManager");
             Field sSmField = findField(smClass, "sStorageManager");
             if (sSmField != null) {
                 Object smService = sSmField.get(null);
-                if (smService == null) {
-                    try {
-                        Class<?> serviceMgrClass = Class.forName("android.os.ServiceManager");
-                        Method getService = serviceMgrClass.getDeclaredMethod("getService", String.class);
-                        getService.setAccessible(true);
-                        Object binder = getService.invoke(null, "mount");
-                        if (binder != null) {
-                            Class<?> stubClass = Class.forName("android.os.storage.IStorageManager$Stub");
-                            Method asInterface = stubClass.getDeclaredMethod("asInterface", Class.forName("android.os.IBinder"));
-                            asInterface.setAccessible(true);
-                            smService = asInterface.invoke(null, binder);
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                }
                 if (smService != null && !Proxy.isProxyClass(smService.getClass())) {
-                    Class<?> iSmClass = Class.forName("android.os.storage.IStorageManager");
-                    Object proxy = Proxy.newProxyInstance(
-                            iSmClass.getClassLoader(),
-                            new Class<?>[]{iSmClass},
-                            new GenericSystemServiceHandler(smService)
-                    );
-                    sSmField.set(null, proxy);
-                }
-            }
-            // 清理并禁用 StorageManager.sVolumeListCache (PropertyInvalidatedCache)，强制走代理
-            Field cacheField = findField(smClass, "sVolumeListCache");
-            if (cacheField != null) {
-                Object cacheObj = cacheField.get(null);
-                if (cacheObj != null) {
-                    try {
-                        Method disableMethod = cacheObj.getClass().getMethod("disableLocal");
-                        disableMethod.setAccessible(true);
-                        disableMethod.invoke(cacheObj);
-                    } catch (Throwable ignored) {
-                    }
+                    sSmField.set(null, wrapPackageIdentityService(sSmField.getType(), smService));
                 }
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static synchronized void hookServiceBinder(String serviceName, String descriptor) {
+        try {
+            Class<?> managerClass = Class.forName("android.os.ServiceManager");
+            Field cacheField = findField(managerClass, "sCache");
+            if (cacheField == null) return;
+            Map<String, IBinder> cache = (Map<String, IBinder>) cacheField.get(null);
+            if (cache == null) return;
+            IBinder cached = cache.get(serviceName);
+            if (cached != null && Proxy.isProxyClass(cached.getClass())
+                    && Proxy.getInvocationHandler(cached) instanceof ServiceBinderHandler) return;
+
+            Method getService = managerClass.getDeclaredMethod("getService", String.class);
+            getService.setAccessible(true);
+            IBinder binder = (IBinder) getService.invoke(null, serviceName);
+            if (binder == null) return;
+            Class<?> stub = Class.forName(descriptor + "$Stub");
+            Method asInterface = stub.getDeclaredMethod("asInterface", IBinder.class);
+            asInterface.setAccessible(true);
+            Object service = asInterface.invoke(null, binder);
+            if (service == null) return;
+            Object proxy = wrapPackageIdentityService(Class.forName(descriptor), service);
+            IBinder binderProxy = (IBinder) Proxy.newProxyInstance(IBinder.class.getClassLoader(),
+                    new Class<?>[]{IBinder.class}, new ServiceBinderHandler(binder, descriptor, proxy));
+            // ServiceManager 无锁读缓存；替换快照，避免并发读到正在修改的 ArrayMap。
+            Map<String, IBinder> updatedCache = new HashMap<>(cache);
+            updatedCache.put(serviceName, binderProxy);
+            cacheField.set(null, updatedCache);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static final class ServiceBinderHandler implements InvocationHandler {
+        private final IBinder binder;
+        private final String descriptor;
+        private final Object service;
+
+        ServiceBinderHandler(IBinder binder, String descriptor, Object service) {
+            this.binder = binder;
+            this.descriptor = descriptor;
+            this.service = service;
+        }
+
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            if ("queryLocalInterface".equals(method.getName()) && descriptor.equals(args[0])) {
+                return service;
+            }
+            return invokeService(binder, method, args);
+        }
+    }
+
+    private static Object wrapPackageIdentityService(Class<?> iface, Object service) {
+        return Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface},
+                (proxy, method, args) -> {
+                    if (args != null) {
+                        for (int i = 0; i < args.length; i++) {
+                            Object arg = args[i];
+                            if (sOrigPkg.equals(arg)) {
+                                args[i] = sClonePkg;
+                            } else if (Build.VERSION.SDK_INT >= 31
+                                    && arg instanceof android.content.AttributionSource) {
+                                android.content.AttributionSource source = (android.content.AttributionSource) arg;
+                                if (source.getUid() == Process.myUid() && sOrigPkg.equals(source.getPackageName())) {
+                                    args[i] = sanitizeAttributionSource(source);
+                                }
+                            }
+                        }
+                    }
+                    return invokeService(service, method, args);
+                });
+    }
+
+    private static Object invokeService(Object service, Method method, Object[] args) throws Throwable {
+        try {
+            return method.invoke(service, args);
+        } catch (InvocationTargetException e) {
+            throw e.getTargetException();
         }
     }
 
@@ -2531,6 +2669,12 @@ public final class CloneRuntimeBootstrap {
      * 通过 sServiceHookedContexts 去重，避免每次重复调用 getSystemService 与反射造成的 UI 线程卡顿。
      */
     private static void hookContextSystemServices(Context context) {
+        for (int depth = 0; context instanceof ContextWrapper && depth < 10; depth++) {
+            Context base = ((ContextWrapper) context).getBaseContext();
+            if (base == null || base == context) return;
+            context = base;
+        }
+        if (context instanceof ContextWrapper) return;
         if (context == null || !sServiceHookedContexts.add(context)) return;
         try {
             Object accountMgr = context.getSystemService(Context.ACCOUNT_SERVICE);
@@ -2685,6 +2829,37 @@ public final class CloneRuntimeBootstrap {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    private static void linkProviderWaitAliases() {
+        if (sOrigToCloneAuthority.isEmpty()) return;
+        try {
+            Object thread = getActivityThread();
+            if (thread == null) return;
+            Field field = findField(thread.getClass(), "mGetProviderKeys");
+            if (field == null) return;
+            Map<Object, Object> keys = (Map<Object, Object>) field.get(thread);
+            if (keys == null) return;
+            Constructor<?> ctor = Class.forName("android.app.ActivityThread$ProviderKey")
+                    .getDeclaredConstructor(String.class, int.class);
+            ctor.setAccessible(true);
+            int userId = Process.myUid() / 100000;
+            synchronized (keys) {
+                for (Map.Entry<String, String> pair : sOrigToCloneAuthority.entrySet()) {
+                    if (pair.getKey().equals(pair.getValue())) continue;
+                    Object origKey = ctor.newInstance(pair.getKey(), userId);
+                    Object cloneKey = ctor.newInstance(pair.getValue(), userId);
+                    Object existing = keys.get(origKey);
+                    if (existing == null) existing = keys.get(cloneKey);
+                    if (existing == null) existing = cloneKey;
+                    // 本地以原版名称等待；系统按注册的分身名称发送发布通知。
+                    keys.putIfAbsent(origKey, existing);
+                    keys.putIfAbsent(cloneKey, existing);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /**
      * 在 ActivityThread 本地 Provider 表中双向注册原始 Authority 与分身 Authority 别名，
      * 使应用内部硬编码 content://<origAuthority>/... 与系统重写后的 content://<cloneAuthority>/...
@@ -2700,13 +2875,16 @@ public final class CloneRuntimeBootstrap {
             Field providerMapField = findField(activityThread.getClass(), "mProviderMap");
             if (providerMapField != null) {
                 Map providerMap = (Map) providerMapField.get(activityThread);
-                if (providerMap != null && !providerMap.isEmpty()) {
+                if (providerMap == null) return;
+                synchronized (providerMap) {
                     Map<Object, Object> additions = new HashMap<>();
-                    for (Object entryObj : new ArrayList<>(providerMap.entrySet())) {
+                    for (Object entryObj : providerMap.entrySet()) {
                         Map.Entry entry = (Map.Entry) entryObj;
                         Object key = entry.getKey();
                         Object val = entry.getValue();
                         if (key == null || val == null) continue;
+
+                        bridgeLocalProviderTransport(val);
 
                         Field authField = findField(key.getClass(), "authority");
                         if (authField != null) {
@@ -2735,6 +2913,75 @@ public final class CloneRuntimeBootstrap {
                     }
                 }
             }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void bridgeLocalProviderTransport(Object record) {
+        try {
+            Field localField = findField(record.getClass(), "mLocalProvider");
+            if (localField == null) return;
+            ContentProvider provider = (ContentProvider) localField.get(record);
+            if (provider == null || sBridgedProviders.contains(provider)) return;
+            Field namesField = findField(record.getClass(), "mNames");
+            if (namesField == null) return;
+            String[] names = (String[]) namesField.get(record);
+            if (names == null) return;
+
+            Set<String> accepted = new LinkedHashSet<>();
+            Map<String, String> cloneAliases = new HashMap<>();
+            for (String name : names) {
+                if (name == null || name.isEmpty()) continue;
+                accepted.add(name);
+                String original = sCloneToOrigAuthority.getOrDefault(name, name);
+                String clone = sOrigToCloneAuthority.get(original);
+                if (clone != null && !clone.equals(original)) {
+                    accepted.add(original);
+                    accepted.add(clone);
+                    cloneAliases.put(clone, original);
+                }
+            }
+            if (!cloneAliases.isEmpty()) {
+                // attachInfo 仍只接收原版 authority；在发布前更新 Transport 自己的校验表。
+                Method setAuthorities = sSetProviderAuthorities;
+                if (setAuthorities == null) return;
+                setAuthorities.invoke(provider, android.text.TextUtils.join(";", accepted));
+                wrapProviderContentInterface(provider, cloneAliases);
+            }
+            sBridgedProviders.add(provider);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void wrapProviderContentInterface(ContentProvider provider, Map<String, String> cloneAliases) {
+        try {
+            Field transportField = findField(ContentProvider.class, "mTransport");
+            if (transportField == null) return;
+            Object transport = transportField.get(provider);
+            if (transport == null) return;
+            Field interfaceField = findField(transport.getClass(), "mInterface");
+            if (interfaceField == null) return;
+            Object original = interfaceField.get(transport);
+            Class<?> iface = interfaceField.getType();
+            if (original == null || !iface.isInterface()) return;
+            Object proxy = Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface},
+                    (instance, method, args) -> {
+                        // Transport 已用真实 authority 完成系统校验；分身自己的代码仍收到原版标识。
+                        if (args != null && Binder.getCallingUid() == Process.myUid()) {
+                            if ("call".equals(method.getName()) && args.length > 0 && args[0] instanceof String) {
+                                args[0] = cloneAliases.getOrDefault(args[0], (String) args[0]);
+                            }
+                            for (int i = 0; i < args.length; i++) {
+                                if (args[i] instanceof Uri) {
+                                    Uri uri = (Uri) args[i];
+                                    String authority = cloneAliases.get(uri.getAuthority());
+                                    if (authority != null) args[i] = uri.buildUpon().authority(authority).build();
+                                }
+                            }
+                        }
+                        return invokeService(original, method, args);
+                    });
+            interfaceField.set(transport, proxy);
         } catch (Throwable ignored) {
         }
     }
@@ -3047,6 +3294,7 @@ public final class CloneRuntimeBootstrap {
             }
             if (pkgInfo.applicationInfo != null) {
                 patchApplicationInfo(pkgInfo.applicationInfo);
+                patchApplicationInfoApkMetadata(pkgInfo.applicationInfo);
             }
             if (pkgInfo.activities != null) {
                 for (ActivityInfo ai : pkgInfo.activities) {
@@ -3095,6 +3343,15 @@ public final class CloneRuntimeBootstrap {
                 }
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static void patchApplicationInfoApkMetadata(ApplicationInfo info) {
+        String originalPath = sReadableOrigApkPath;
+        if (!originalPath.isEmpty() && isSelfOrOrigPackage(info.packageName)
+                && info.uid == Process.myUid()) {
+            info.sourceDir = originalPath;
+            info.publicSourceDir = originalPath;
         }
     }
 
@@ -3233,6 +3490,7 @@ public final class CloneRuntimeBootstrap {
                 ApplicationInfo ai = (ApplicationInfo) result;
                 if (isSelfOrOrigPackage(ai.packageName)) {
                     patchApplicationInfo(ai);
+                    patchApplicationInfoApkMetadata(ai);
                 }
                 return ai;
             }
@@ -3303,6 +3561,16 @@ public final class CloneRuntimeBootstrap {
             String name = method.getName();
             Intent origImplicitIntent = null;
             int intentArgIndex = -1;
+
+            // 与 getPackageInfo 的原版签名视图保持一致；其他应用仍由系统验证。
+            Signature[] signatures = sOrigSignatures;
+            if (signatures != null && signatures.length > 0 && args != null && args.length == 3
+                    && args[1] instanceof byte[] && args[2] instanceof Integer
+                    && (("hasSigningCertificate".equals(name) && args[0] instanceof String
+                            && isSelfOrOrigPackage((String) args[0]))
+                        || ("hasUidSigningCertificate".equals(name) && Integer.valueOf(Process.myUid()).equals(args[0])))) {
+                return hasOriginalSigningCertificate(signatures, (byte[]) args[1], (Integer) args[2]);
+            }
 
             try {
                 if (args != null) {
@@ -3408,7 +3676,8 @@ public final class CloneRuntimeBootstrap {
 
             // 关键：仅当 StorageManager / Environment 紧邻栈顶直接调用 getPackagesForUid(myUid) 执行挂载卷校验时，
             // 才保留真实的 sClonePkg；其余任何来自应用、ContentProvider 调用链或无线保镖的查询一律还原为 sOrigPkg！
-            if ("getPackagesForUid".equals(name) && result instanceof String[]) {
+            if ("getPackagesForUid".equals(name) && result instanceof String[]
+                    && args != null && args.length == 1 && Integer.valueOf(Process.myUid()).equals(args[0])) {
                 try {
                     StackTraceElement[] stack = new Throwable().getStackTrace();
                     int limit = Math.min(stack.length, 6);
@@ -3610,6 +3879,7 @@ public final class CloneRuntimeBootstrap {
 
                     // publishContentProviders: 确保发往 system_server 的 ContentProviderHolder.info 的 packageName 与 authority 为分身真实标识
                     if ("publishContentProviders".equals(name) && args.length >= 2 && args[1] instanceof List) {
+                        registerLocalProviderAliases();
                         publishedProvidersToRestore = new ArrayList<>();
                         for (Object holder : (List) args[1]) {
                             if (holder == null) continue;
