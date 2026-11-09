@@ -2,15 +2,20 @@ package com.safematrix.cloner.runtime;
 
 import android.os.Environment;
 import java.io.File;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 代理 Environment.UserEnvironment，在 ContextImpl 调用 getExternalFilesDirs / getExternalCacheDirs / getObbDirs 时，
  * 将传入的伪装原包名 (sOrigPkg) 自动重定向为当前分身的真实隔离包名 (sClonePkg)，
  * 并直接基于公开路径构造 File[]（彻底避免在 Android 11~15 上调用隐藏 super 方法触发 NoSuchMethodError 或返回空数组导致 NPE 闪退）。
+ * 同时缓存外部存储根目录与子目录结果，彻底消除微信/QQ启动期高频调用 Environment.getExternalStorageDirectory() 引发的 Binder IPC 与磁盘 I/O 卡顿。
  */
 public final class LjmUserEnvironment extends Environment.UserEnvironment {
 
     private final int mUserId;
+    private volatile File[] mCachedExternalDirs;
+    private volatile File mCachedBaseDir;
+    private final ConcurrentHashMap<String, File[]> mSubDirCache = new ConcurrentHashMap<>();
 
     public LjmUserEnvironment(int userId) {
         super(userId);
@@ -29,34 +34,53 @@ public final class LjmUserEnvironment extends Environment.UserEnvironment {
     }
 
     private File getExternalBaseDir() {
+        File cached = mCachedBaseDir;
+        if (cached != null) {
+            return cached;
+        }
         try {
             File[] dirs = getExternalDirs();
             if (dirs != null && dirs.length > 0 && dirs[0] != null && !dirs[0].getPath().isEmpty()) {
+                mCachedBaseDir = dirs[0];
                 return dirs[0];
             }
         } catch (Throwable ignored) {
         }
         int uid = mUserId >= 0 ? mUserId : 0;
-        return new File("/storage/emulated/" + uid);
+        File fallback = new File("/storage/emulated/" + uid);
+        mCachedBaseDir = fallback;
+        return fallback;
     }
 
     @Override
     public File[] getExternalDirs() {
+        File[] cached = mCachedExternalDirs;
+        if (cached != null) {
+            return cached;
+        }
         try {
             File[] dirs = super.getExternalDirs();
             if (dirs != null && dirs.length > 0 && dirs[0] != null) {
+                mCachedExternalDirs = dirs;
                 return dirs;
             }
         } catch (Throwable ignored) {
         }
         int uid = mUserId >= 0 ? mUserId : 0;
-        return new File[]{new File("/storage/emulated/" + uid)};
+        File[] fallback = new File[]{new File("/storage/emulated/" + uid)};
+        mCachedExternalDirs = fallback;
+        return fallback;
     }
 
     private File[] buildAppSubDir(String topFolder, String packageName, String subFolder) {
         String mapped = mapPkg(packageName);
         if (mapped == null || mapped.isEmpty()) {
             mapped = CloneRuntimeBootstrap.getClonePackageName();
+        }
+        String cacheKey = topFolder + "|" + mapped + "|" + (subFolder != null ? subFolder : "");
+        File[] cached = mSubDirCache.get(cacheKey);
+        if (cached != null) {
+            return cached;
         }
         File base = getExternalBaseDir();
         File pkgDir = new File(new File(base, "Android/" + topFolder), mapped);
@@ -67,7 +91,9 @@ public final class LjmUserEnvironment extends Environment.UserEnvironment {
             }
         } catch (Throwable ignored) {
         }
-        return new File[]{target};
+        File[] result = new File[]{target};
+        mSubDirCache.put(cacheKey, result);
+        return result;
     }
 
     @Override

@@ -143,16 +143,25 @@ public class LjmAppComponentFactory extends AppComponentFactory {
             throws InstantiationException, IllegalAccessException, ClassNotFoundException {
         try {
             CloneRuntimeBootstrap.ensureInstalled(cl);
+            CloneRuntimeBootstrap.onBeforeComponentInstantiate(intent);
         } catch (Throwable ignored) {
         }
+        BroadcastReceiver receiver = null;
         AppComponentFactory orig = getOrigFactory(cl);
         if (orig != null) {
             try {
-                return orig.instantiateReceiver(cl, className, intent);
+                receiver = orig.instantiateReceiver(cl, className, intent);
             } catch (Throwable ignored) {
             }
         }
-        return super.instantiateReceiver(cl, className, intent);
+        if (receiver == null) {
+            receiver = super.instantiateReceiver(cl, className, intent);
+        }
+        try {
+            CloneRuntimeBootstrap.onReceiverInstantiated(receiver, intent);
+        } catch (Throwable ignored) {
+        }
+        return receiver;
     }
 
     @Override
@@ -160,16 +169,25 @@ public class LjmAppComponentFactory extends AppComponentFactory {
             throws InstantiationException, IllegalAccessException, ClassNotFoundException {
         try {
             CloneRuntimeBootstrap.ensureInstalled(cl);
+            CloneRuntimeBootstrap.onBeforeComponentInstantiate(intent);
         } catch (Throwable ignored) {
         }
+        Service service = null;
         AppComponentFactory orig = getOrigFactory(cl);
         if (orig != null) {
             try {
-                return orig.instantiateService(cl, className, intent);
+                service = orig.instantiateService(cl, className, intent);
             } catch (Throwable ignored) {
             }
         }
-        return super.instantiateService(cl, className, intent);
+        if (service == null) {
+            service = super.instantiateService(cl, className, intent);
+        }
+        try {
+            CloneRuntimeBootstrap.onServiceInstantiated(service, intent);
+        } catch (Throwable ignored) {
+        }
+        return service;
     }
 
     @Override

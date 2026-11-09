@@ -57,12 +57,13 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.7.0)
+ * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.2)
  *
  * 核心设计（「对内原包名 sOrigPkg + 对外分身包名 sClonePkg」双视图零冲突架构）：
  * 1. 应用层视图（Context.getPackageName / ApplicationInfo.packageName / PackageInfo.packageName /
@@ -81,7 +82,7 @@ import java.util.zip.ZipFile;
 public final class CloneRuntimeBootstrap {
 
     private static final String CONFIG_ASSET_PATH = "assets/ljm_clone_config.properties";
-    private static final String HEAL_MARKER_FILE = ".ljm_v110_healed";
+    private static final String HEAL_MARKER_FILE = ".ljm_v111_healed";
 
     private static final AtomicBoolean sHiddenApiBypassed = new AtomicBoolean(false);
     private static final AtomicBoolean sEarlyInited = new AtomicBoolean(false);
@@ -93,6 +94,13 @@ public final class CloneRuntimeBootstrap {
     private static final AtomicBoolean sInstrumentationHooked = new AtomicBoolean(false);
     private static final Set<Application> sLifecycleRegisteredApps =
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Application, Boolean>()));
+    private static final Set<Context> sServiceHookedContexts =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Context, Boolean>()));
+    private static final ConcurrentHashMap<String, Field> sFieldCache = new ConcurrentHashMap<>(256);
+    private static final ConcurrentHashMap<String, Boolean> sImplicitIntentCache = new ConcurrentHashMap<>(64);
+    private static volatile Object sCachedActivityThread = null;
+    private static volatile Object sCachedLoadedApk = null;
+    private static volatile Field sCachedLoadedApkPkgField = null;
 
     private static volatile String sOrigPkg = "";
     private static volatile String sClonePkg = "";
@@ -499,9 +507,13 @@ public final class CloneRuntimeBootstrap {
 
     public static void onBeforeComponentInstantiate(Intent intent) {
         try {
-            ensureInstalled(CloneRuntimeBootstrap.class.getClassLoader());
-            registerLocalProviderAliases();
-            hookWindowSession();
+            Object at = getActivityThread();
+            if (at != null) {
+                setLoadedApkPackageName(at, sOrigPkg);
+            }
+            if (!sInstalled.get()) {
+                ensureInstalled(CloneRuntimeBootstrap.class.getClassLoader());
+            }
             if (intent != null) {
                 restoreIntentToOrigInPlace(intent);
             }
@@ -511,9 +523,17 @@ public final class CloneRuntimeBootstrap {
 
     public static void onBeforeActivityInstantiate(ClassLoader cl, String className, Intent intent) {
         try {
-            ensureInstalled(cl);
-            registerLocalProviderAliases();
+            Object at = getActivityThread();
+            if (at != null) {
+                // createBaseContextForActivity 已经执行完毕并生成了 AttributionSource(sClonePkg) 的 ContextImpl，
+                // 立即在 Activity.<init> / Activity.attach / onCreate 之前将 LoadedApk.mPackageName 恢复为 sOrigPkg！
+                setLoadedApkPackageName(at, sOrigPkg);
+            }
+            if (!sInstalled.get()) {
+                ensureInstalled(cl);
+            }
             hookWindowSession();
+            hookSettingsProviderCaches();
             if (intent != null) {
                 restoreIntentToOrigInPlace(intent);
             }
@@ -524,6 +544,10 @@ public final class CloneRuntimeBootstrap {
     public static void onActivityInstantiated(final Activity activity, final Intent intent) {
         if (activity == null) return;
         try {
+            Object at = getActivityThread();
+            if (at != null) {
+                setLoadedApkPackageName(at, sOrigPkg);
+            }
             sKnownContexts.add(activity);
             if (intent != null) {
                 restoreIntentToOrigInPlace(intent);
@@ -556,6 +580,10 @@ public final class CloneRuntimeBootstrap {
     public static void onServiceInstantiated(final android.app.Service service, final Intent intent) {
         if (service == null) return;
         try {
+            Object at = getActivityThread();
+            if (at != null) {
+                setLoadedApkPackageName(at, sOrigPkg);
+            }
             sKnownContexts.add(service);
             if (intent != null) {
                 restoreIntentToOrigInPlace(intent);
@@ -570,10 +598,13 @@ public final class CloneRuntimeBootstrap {
                         @Override
                         public void run() {
                             try {
+                                Object curAt = getActivityThread();
+                                if (curAt != null) {
+                                    setLoadedApkPackageName(curAt, sOrigPkg);
+                                }
                                 fixContextAttribution(service);
                                 ensureContextPackageManagerHooked(service);
                                 hookContextSystemServices(service);
-                                fixAllKnownContextsAttribution();
                             } catch (Throwable ignored) {
                             }
                         }
@@ -587,10 +618,13 @@ public final class CloneRuntimeBootstrap {
 
     public static void onReceiverInstantiated(final android.content.BroadcastReceiver receiver, final Intent intent) {
         try {
+            Object at = getActivityThread();
+            if (at != null) {
+                setLoadedApkPackageName(at, sOrigPkg);
+            }
             if (intent != null) {
                 restoreIntentToOrigInPlace(intent);
             }
-            fixAllKnownContextsAttribution();
         } catch (Throwable ignored) {
         }
     }
@@ -969,7 +1003,7 @@ public final class CloneRuntimeBootstrap {
             cleanSafeModeAndCrashMarkers(new File(dataDir, "shared_prefs"));
             cleanSafeModeAndCrashMarkers(new File(dataDir, "files"));
 
-            // 4. 首次运行 v110 引擎时，清理旧版留下的无线保镖与 MTOP 失败缓存
+            // 4. 首次运行 v111 引擎时，清理旧版留下的无线保镖与 MTOP 失败缓存
             File marker = new File(dataDir, HEAL_MARKER_FILE);
             if (!marker.exists()) {
                 try {
@@ -978,6 +1012,7 @@ public final class CloneRuntimeBootstrap {
                     new File(dataDir, ".ljm_v107_healed").delete();
                     new File(dataDir, ".ljm_v108_healed").delete();
                     new File(dataDir, ".ljm_v109_healed").delete();
+                    new File(dataDir, ".ljm_v110_healed").delete();
                 } catch (Throwable ignored) {
                 }
                 clearDirectoryChildren(new File(dataDir, "app_SGLib"));
@@ -1205,19 +1240,33 @@ public final class CloneRuntimeBootstrap {
         }
     }
 
+    private static final Set<Object> sPatchedContextObjects =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Object, Boolean>()));
+
     private static void setLoadedApkPackageName(Object activityThread, String pkgName) {
         if (activityThread == null || pkgName == null || pkgName.isEmpty()) return;
         try {
+            Object loadedApk = sCachedLoadedApk;
+            Field pkgField = sCachedLoadedApkPkgField;
+            if (loadedApk != null && pkgField != null) {
+                Object cur = pkgField.get(loadedApk);
+                if (!pkgName.equals(cur)) {
+                    pkgField.set(loadedApk, pkgName);
+                }
+                return;
+            }
             Field boundField = findField(activityThread.getClass(), "mBoundApplication");
             if (boundField != null) {
                 Object boundApp = boundField.get(activityThread);
                 if (boundApp != null) {
                     Field infoField = findField(boundApp.getClass(), "info");
                     if (infoField != null) {
-                        Object loadedApk = infoField.get(boundApp);
+                        loadedApk = infoField.get(boundApp);
                         if (loadedApk != null) {
-                            Field pkgField = findField(loadedApk.getClass(), "mPackageName");
+                            pkgField = findField(loadedApk.getClass(), "mPackageName");
                             if (pkgField != null) {
+                                sCachedLoadedApk = loadedApk;
+                                sCachedLoadedApkPkgField = pkgField;
                                 pkgField.set(loadedApk, pkgName);
                             }
                         }
@@ -1380,13 +1429,20 @@ public final class CloneRuntimeBootstrap {
         if (ctxObj == null) return;
         try {
             Field basePkgField = findField(ctxObj.getClass(), "mBasePackageName");
+            Field opPkgField = findField(ctxObj.getClass(), "mOpPackageName");
+            if (sPatchedContextObjects.contains(ctxObj)) {
+                boolean baseOk = (basePkgField == null) || sClonePkg.equals(basePkgField.get(ctxObj));
+                boolean opOk = (opPkgField == null) || sClonePkg.equals(opPkgField.get(ctxObj));
+                if (baseOk && opOk) {
+                    return;
+                }
+            }
             if (basePkgField != null) {
                 Object curVal = basePkgField.get(ctxObj);
                 if (!sClonePkg.equals(curVal)) {
                     basePkgField.set(ctxObj, sClonePkg);
                 }
             }
-            Field opPkgField = findField(ctxObj.getClass(), "mOpPackageName");
             if (opPkgField != null) {
                 Object curVal = opPkgField.get(ctxObj);
                 if (!sClonePkg.equals(curVal)) {
@@ -1425,6 +1481,7 @@ public final class CloneRuntimeBootstrap {
             if ("android.app.ContextImpl".equals(ctxObj.getClass().getName())) {
                 fixContextImplExternalDirs(ctxObj);
             }
+            sPatchedContextObjects.add(ctxObj);
         } catch (Throwable ignored) {
         }
     }
@@ -1483,6 +1540,10 @@ public final class CloneRuntimeBootstrap {
     public static void patchActivityIdentity(Activity activity) {
         if (activity == null || !isConfigured()) return;
         try {
+            Object at = getActivityThread();
+            if (at != null) {
+                setLoadedApkPackageName(at, sOrigPkg);
+            }
             fixContextAttribution(activity);
             ensureContextPackageManagerHooked(activity);
             hookContextSystemServices(activity);
@@ -1819,8 +1880,12 @@ public final class CloneRuntimeBootstrap {
     }
 
     /**
-     * 为 ActivityThread.mH 挂载轻量无侵入观察器（绝不替换 ActivityThread.mInstrumentation，
-     * 从而让阿里 Atlas / PanguInstrumentation 等自定义 Instrumentation 的 execStartActivity 与 callActivityOnResume 100% 原生运行）
+     * 为 ActivityThread.mH 挂载轻量无侵入观察器：
+     * 1. 仅在真正处理 LaunchActivityItem 的微秒级窗口内将 LoadedApk.mPackageName 临时设为 sClonePkg（使 createBaseContextForActivity
+     *    原生生成 AttributionSource(sClonePkg) 的 ContextImpl），并在紧随其后的 onBeforeActivityInstantiate 中立即恢复为 sOrigPkg！
+     * 2. 对所有非 Launch 消息（如 ResumeActivityItem、Service 生命周期、BroadcastReceiver、动画帧等），全程保持 LoadedApk.mPackageName = sOrigPkg，
+     *    彻底杜绝闲鱼/淘宝在 UserLoginActivity.onResume / XStateService / MTOP 并发签名线程中读到 .ljm 后缀包名导致「网络不通」！
+     * 3. 自动将 BIND_SERVICE / SERVICE_ARGS / CREATE_SERVICE / RECEIVER / NewIntentItem 中的 Intent 与 ComponentInfo 还原为 sOrigPkg。
      */
     private static void installActivityThreadHandlerObserver(final Object activityThread) {
         if (activityThread == null || !sHandlerHooked.compareAndSet(false, true)) return;
@@ -1836,15 +1901,17 @@ public final class CloneRuntimeBootstrap {
             cbField.set(mH, new Handler.Callback() {
                 @Override
                 public boolean handleMessage(Message msg) {
+                    boolean isLaunch = false;
+                    int what = (msg != null) ? msg.what : 0;
                     try {
-                        // 在 ActivityThread.mH 处理 LAUNCH_ACTIVITY / EXECUTE_TRANSACTION 等消息创建 ContextImpl 之前，
-                        // 临时将 LoadedApk.mPackageName 设为 sClonePkg，确保 createBaseContextForActivity 原生生成
-                        // AttributionSource(sClonePkg) 的 ContextImpl（随后在 onBeforeActivityInstantiate 及 finally 中恢复为 sOrigPkg）
-                        setLoadedApkPackageName(activityThread, sClonePkg);
-                        fixAllKnownContextsAttribution(activityThread);
-                        registerLocalProviderAliases();
-                        hookWindowSession();
-                        hookSettingsProviderCaches();
+                        isLaunch = inspectAndPrepareHandlerMessage(msg);
+                        if (isLaunch) {
+                            setLoadedApkPackageName(activityThread, sClonePkg);
+                            hookWindowSession();
+                            hookSettingsProviderCaches();
+                        } else {
+                            setLoadedApkPackageName(activityThread, sOrigPkg);
+                        }
                     } catch (Throwable ignored) {
                     }
                     try {
@@ -1856,8 +1923,10 @@ public final class CloneRuntimeBootstrap {
                     } finally {
                         try {
                             setLoadedApkPackageName(activityThread, sOrigPkg);
-                            fixAllKnownContextsAttribution(activityThread);
-                            hookSettingsProviderCaches();
+                            if (isLaunch || what == 113 || what == 114 || what == 115 || what == 121) {
+                                fixAllKnownContextsAttribution(activityThread);
+                                hookSettingsProviderCaches();
+                            }
                         } catch (Throwable ignored) {
                         }
                     }
@@ -1865,6 +1934,87 @@ public final class CloneRuntimeBootstrap {
             });
         } catch (Throwable ignored) {
         }
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static boolean inspectAndPrepareHandlerMessage(Message msg) {
+        if (msg == null) return false;
+        int what = msg.what;
+        Object obj = msg.obj;
+        if (what == 100) {
+            return true;
+        }
+        if (what == 159 && obj != null) {
+            boolean hasLaunch = false;
+            for (String listFieldName : new String[]{"mTransactionItems", "mActivityCallbacks"}) {
+                Field listField = findField(obj.getClass(), listFieldName);
+                if (listField == null) continue;
+                try {
+                    Object itemsObj = listField.get(obj);
+                    if (itemsObj instanceof List) {
+                        List items = (List) itemsObj;
+                        for (int i = 0; i < items.size(); i++) {
+                            Object item = items.get(i);
+                            if (item == null) continue;
+                            String itemCls = item.getClass().getName();
+                            if (itemCls.endsWith("LaunchActivityItem")) {
+                                hasLaunch = true;
+                            } else {
+                                Field intentField = findField(item.getClass(), "mIntent");
+                                if (intentField != null) {
+                                    Object intentObj = intentField.get(item);
+                                    if (intentObj instanceof Intent) {
+                                        restoreIntentToOrigInPlace((Intent) intentObj);
+                                    }
+                                }
+                                Field intentsField = findField(item.getClass(), "mIntents");
+                                if (intentsField != null) {
+                                    Object intentsObj = intentsField.get(item);
+                                    if (intentsObj instanceof List) {
+                                        List intentsList = (List) intentsObj;
+                                        for (int k = 0; k < intentsList.size(); k++) {
+                                            Object it = intentsList.get(k);
+                                            if (it instanceof Intent) {
+                                                restoreIntentToOrigInPlace((Intent) it);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return hasLaunch;
+        }
+        if ((what == 113 || what == 114 || what == 115 || what == 121 || what == 122) && obj != null) {
+            try {
+                Field intentField = findField(obj.getClass(), "intent");
+                if (intentField != null) {
+                    Object intentObj = intentField.get(obj);
+                    if (intentObj instanceof Intent) {
+                        restoreIntentToOrigInPlace((Intent) intentObj);
+                    }
+                }
+                Field argsField = findField(obj.getClass(), "args");
+                if (argsField != null) {
+                    Object argsObj = argsField.get(obj);
+                    if (argsObj instanceof Intent) {
+                        restoreIntentToOrigInPlace((Intent) argsObj);
+                    }
+                }
+                Field infoField = findField(obj.getClass(), "info");
+                if (infoField != null) {
+                    Object infoObj = infoField.get(obj);
+                    if (infoObj instanceof ComponentInfo) {
+                        patchComponentInfo((ComponentInfo) infoObj);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
     /**
@@ -2377,11 +2527,11 @@ public final class CloneRuntimeBootstrap {
     }
 
     /**
-     * 为指定 Context 挂载 AccountManager、AppOpsManager、StorageManager、ConnectivityManager、WifiManager、
-     * TelephonyManager、LocationManager、ClipboardManager 等内部 IInterface 代理
+     * 为指定 Context 挂载 AccountManager、AppOpsManager、StorageManager、ClipboardManager 等核心内部 IInterface 代理。
+     * 通过 sServiceHookedContexts 去重，避免每次重复调用 getSystemService 与反射造成的 UI 线程卡顿。
      */
     private static void hookContextSystemServices(Context context) {
-        if (context == null) return;
+        if (context == null || !sServiceHookedContexts.add(context)) return;
         try {
             Object accountMgr = context.getSystemService(Context.ACCOUNT_SERVICE);
             if (accountMgr != null) {
@@ -2393,15 +2543,7 @@ public final class CloneRuntimeBootstrap {
         String[] serviceNames = new String[]{
                 Context.APP_OPS_SERVICE,
                 Context.STORAGE_SERVICE,
-                Context.CONNECTIVITY_SERVICE,
-                Context.WIFI_SERVICE,
-                Context.TELEPHONY_SERVICE,
-                Context.LOCATION_SERVICE,
                 Context.CLIPBOARD_SERVICE,
-                Context.NOTIFICATION_SERVICE,
-                Context.AUDIO_SERVICE,
-                Context.JOB_SCHEDULER_SERVICE,
-                Context.ALARM_SERVICE,
                 Context.USER_SERVICE
         };
         for (String name : serviceNames) {
@@ -2727,11 +2869,20 @@ public final class CloneRuntimeBootstrap {
     }
 
     /**
-     * 检查当前分身自身是否定义了能够响应指定隐式 Intent 的 Activity 或 Service
+     * 检查当前分身自身是否定义了能够响应指定隐式 Intent 的 Activity 或 Service（带内存缓存以消除重复 PM IPC 开销）
      */
     @SuppressWarnings("deprecation")
     private static boolean doesCloneHandleImplicitIntent(Intent intent) {
         if (intent == null || Boolean.TRUE.equals(sInIntentResolution.get())) return false;
+        Uri data = intent.getData();
+        String cacheKey = (intent.getAction() != null ? intent.getAction() : "")
+                + "|" + (data != null && data.getScheme() != null ? data.getScheme() : "")
+                + "|" + (data != null && data.getAuthority() != null ? data.getAuthority() : "")
+                + "|" + (intent.getType() != null ? intent.getType() : "");
+        Boolean cached = sImplicitIntentCache.get(cacheKey);
+        if (cached != null) {
+            return cached.booleanValue();
+        }
         sInIntentResolution.set(Boolean.TRUE);
         try {
             Intent probe = new Intent(intent);
@@ -2743,12 +2894,15 @@ public final class CloneRuntimeBootstrap {
                 if (pm != null) {
                     List<ResolveInfo> acts = pm.queryIntentActivities(probe, 0);
                     if (acts != null && !acts.isEmpty()) {
+                        sImplicitIntentCache.put(cacheKey, Boolean.TRUE);
                         return true;
                     }
                     List<ResolveInfo> srvs = pm.queryIntentServices(probe, 0);
                     if (srvs != null && !srvs.isEmpty()) {
+                        sImplicitIntentCache.put(cacheKey, Boolean.TRUE);
                         return true;
                     }
+                    sImplicitIntentCache.put(cacheKey, Boolean.FALSE);
                     return false;
                 }
             }
@@ -2767,6 +2921,7 @@ public final class CloneRuntimeBootstrap {
                             if (res instanceof ResolveInfo) {
                                 String resolvedPkg = extractResolveInfoPkg((ResolveInfo) res);
                                 if (sClonePkg.equals(resolvedPkg)) {
+                                    sImplicitIntentCache.put(cacheKey, Boolean.TRUE);
                                     return true;
                                 }
                             }
@@ -2778,6 +2933,7 @@ public final class CloneRuntimeBootstrap {
         } finally {
             sInIntentResolution.set(Boolean.FALSE);
         }
+        sImplicitIntentCache.put(cacheKey, Boolean.FALSE);
         return false;
     }
 
@@ -3050,6 +3206,22 @@ public final class CloneRuntimeBootstrap {
     private static Object restorePmResultObject(Object result) {
         if (result == null) return null;
         try {
+            if (result instanceof String) {
+                String str = (String) result;
+                if (sClonePkg.equals(str)) {
+                    return sOrigPkg;
+                }
+                if (str.startsWith(sClonePkg + ":")) {
+                    return mapCloneProcessToOrig(str);
+                }
+                if (sCloneToOrigAuthority.containsKey(str)) {
+                    return sCloneToOrigAuthority.get(str);
+                }
+                if (sCloneToOrigPermission.containsKey(str)) {
+                    return sCloneToOrigPermission.get(str);
+                }
+                return str;
+            }
             if (result instanceof PackageInfo) {
                 PackageInfo pi = (PackageInfo) result;
                 if (isSelfOrOrigPackage(pi.packageName)) {
@@ -3234,20 +3406,16 @@ public final class CloneRuntimeBootstrap {
                 throw e.getTargetException();
             }
 
-            // 关键：当 Android 系统框架内部（如 StorageManager.getVolumeList、Environment、AppOpsManager、Settings 等）
-            // 调用 getPackagesForUid(myUid) 获取当前 UID 对应的真实包名以执行跨进程 IPC 校验时，
-            // 必须保留真实的 sClonePkg，绝不可还原为 sOrigPkg，否则会触发 SecurityException: callingPackage does not match UID！
+            // 关键：仅当 StorageManager / Environment 紧邻栈顶直接调用 getPackagesForUid(myUid) 执行挂载卷校验时，
+            // 才保留真实的 sClonePkg；其余任何来自应用、ContentProvider 调用链或无线保镖的查询一律还原为 sOrigPkg！
             if ("getPackagesForUid".equals(name) && result instanceof String[]) {
                 try {
                     StackTraceElement[] stack = new Throwable().getStackTrace();
-                    for (StackTraceElement el : stack) {
-                        String cls = el.getClassName();
+                    int limit = Math.min(stack.length, 6);
+                    for (int i = 0; i < limit; i++) {
+                        String cls = stack[i].getClassName();
                         if (cls != null && (cls.startsWith("android.os.storage.")
-                                || cls.startsWith("android.os.Environment")
-                                || cls.startsWith("android.app.AppOpsManager")
-                                || cls.startsWith("android.provider.Settings")
-                                || cls.startsWith("android.permission.")
-                                || cls.startsWith("android.content.ContentResolver"))) {
+                                || cls.startsWith("android.os.Environment"))) {
                             return result;
                         }
                     }
@@ -3384,7 +3552,6 @@ public final class CloneRuntimeBootstrap {
             List<ProviderInfo> publishedProvidersToRestore = null;
 
             try {
-                fixAllKnownContextsAttribution();
                 if (args != null) {
                     for (int i = 0; i < args.length; i++) {
                         Object arg = args[i];
@@ -3541,6 +3708,23 @@ public final class CloneRuntimeBootstrap {
                                             proc.pkgList[i] = sOrigPkg;
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                } else if ("getServices".equals(name) || "getRunningServices".equals(name)) {
+                    if (result instanceof List) {
+                        for (Object item : (List) result) {
+                            if (item instanceof ActivityManager.RunningServiceInfo) {
+                                ActivityManager.RunningServiceInfo rsi = (ActivityManager.RunningServiceInfo) item;
+                                if (rsi.service != null && sClonePkg.equals(rsi.service.getPackageName())) {
+                                    rsi.service = new ComponentName(sOrigPkg, rsi.service.getClassName());
+                                }
+                                if (rsi.process != null && rsi.process.startsWith(sClonePkg)) {
+                                    rsi.process = mapCloneProcessToOrig(rsi.process);
+                                }
+                                if (sClonePkg.equals(rsi.clientPackage)) {
+                                    rsi.clientPackage = sOrigPkg;
                                 }
                             }
                         }
@@ -3724,29 +3908,63 @@ public final class CloneRuntimeBootstrap {
     }
 
     private static Object getActivityThread() {
+        Object cached = sCachedActivityThread;
+        if (cached != null) return cached;
         try {
             Class<?> atClass = Class.forName("android.app.ActivityThread");
             Method m = atClass.getDeclaredMethod("currentActivityThread");
             m.setAccessible(true);
             Object at = m.invoke(null);
-            if (at != null) return at;
+            if (at != null) {
+                sCachedActivityThread = at;
+                return at;
+            }
             Field f = findField(atClass, "sCurrentActivityThread");
-            return f != null ? f.get(null) : null;
+            Object val = f != null ? f.get(null) : null;
+            if (val != null) {
+                sCachedActivityThread = val;
+            }
+            return val;
         } catch (Throwable ignored) {
             return null;
         }
     }
 
+    private static volatile Field sNoSuchFieldSentinel = null;
+
+    private static Field getNoSuchFieldSentinel() {
+        Field sentinel = sNoSuchFieldSentinel;
+        if (sentinel == null) {
+            try {
+                sentinel = CloneRuntimeBootstrap.class.getDeclaredField("sNoSuchFieldSentinel");
+                sNoSuchFieldSentinel = sentinel;
+            } catch (Throwable ignored) {
+            }
+        }
+        return sentinel;
+    }
+
     private static Field findField(Class<?> cls, String name) {
+        if (cls == null || name == null) return null;
+        String key = cls.getName() + "#" + name;
+        Field cached = sFieldCache.get(key);
+        if (cached != null) {
+            return (cached == sNoSuchFieldSentinel) ? null : cached;
+        }
         Class<?> curr = cls;
         while (curr != null && curr != Object.class) {
             try {
                 Field f = curr.getDeclaredField(name);
                 f.setAccessible(true);
+                sFieldCache.put(key, f);
                 return f;
             } catch (NoSuchFieldException ignored) {
                 curr = curr.getSuperclass();
             }
+        }
+        Field sentinel = getNoSuchFieldSentinel();
+        if (sentinel != null) {
+            sFieldCache.put(key, sentinel);
         }
         return null;
     }
