@@ -67,7 +67,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.4)
+ * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.5)
  *
  * 核心设计（「对内原包名 sOrigPkg + 对外分身包名 sClonePkg」双视图零冲突架构）：
  * 1. 应用层视图（Context.getPackageName / ApplicationInfo.packageName / PackageInfo.packageName /
@@ -86,7 +86,7 @@ import java.util.zip.ZipFile;
 public final class CloneRuntimeBootstrap {
 
     private static final String CONFIG_ASSET_PATH = "assets/ljm_clone_config.properties";
-    private static final String HEAL_MARKER_FILE = ".ljm_v113_healed";
+    private static final String HEAL_MARKER_FILE = ".ljm_v114_healed";
 
     private static final AtomicBoolean sHiddenApiBypassed = new AtomicBoolean(false);
     private static final AtomicBoolean sEarlyInited = new AtomicBoolean(false);
@@ -1070,6 +1070,7 @@ public final class CloneRuntimeBootstrap {
                     new File(dataDir, ".ljm_v110_healed").delete();
                     new File(dataDir, ".ljm_v111_healed").delete();
                     new File(dataDir, ".ljm_v112_healed").delete();
+                    new File(dataDir, ".ljm_v113_healed").delete();
                 } catch (Throwable ignored) {
                 }
                 clearDirectoryChildren(new File(dataDir, "app_SGLib"));
@@ -2496,6 +2497,9 @@ public final class CloneRuntimeBootstrap {
         // ConnectivityManager 也可能在 Service.onCreate 中使用尚未修正的 Context。
         hookServiceBinder("mount", "android.os.storage.IStorageManager");
         hookServiceBinder(Context.CONNECTIVITY_SERVICE, "android.net.IConnectivityManager");
+        // Autofill 的异步 startSession 会校验 Activity 组件所属 UID。组件名不匹配时系统不回传结果，
+        // 导致输入框在主线程等待 5 秒；仅在 Binder 边界转换组件名，保留应用侧的原包名视图。
+        hookServiceBinder("autofill", "android.view.autofill.IAutoFillManager");
 
         // 兼容在挂钩之前已经缓存了 IStorageManager 的系统版本。
         try {
@@ -2571,6 +2575,11 @@ public final class CloneRuntimeBootstrap {
                             Object arg = args[i];
                             if (sOrigPkg.equals(arg)) {
                                 args[i] = sClonePkg;
+                            } else if (arg instanceof ComponentName) {
+                                ComponentName component = (ComponentName) arg;
+                                if (sOrigPkg.equals(component.getPackageName())) {
+                                    args[i] = new ComponentName(sClonePkg, component.getClassName());
+                                }
                             } else if (Build.VERSION.SDK_INT >= 31
                                     && arg instanceof android.content.AttributionSource) {
                                 android.content.AttributionSource source = (android.content.AttributionSource) arg;
