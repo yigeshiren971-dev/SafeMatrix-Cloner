@@ -378,7 +378,7 @@ fun LingJingMainScreen() {
                                     shape = RoundedCornerShape(6.dp)
                                 ) {
                                     Text(
-                                        text = "v1.9.1",
+                                        text = "v${BuildConfig.VERSION_NAME}",
                                         color = Color(0xFF10B981),
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,

@@ -37,7 +37,7 @@ import java.util.zip.ZipOutputStream
  */
 object ApkCloneEngine {
 
-    private const val ENGINE_PATCH_VERSION = 112
+    private const val ENGINE_PATCH_VERSION = 113
     private const val RUNTIME_HOOK_ASSET_NAME = "ljm_runtime_hook.dex"
     private const val CLONE_CONFIG_ENTRY_NAME = "assets/ljm_clone_config.properties"
 
@@ -59,7 +59,7 @@ object ApkCloneEngine {
     }
 
     /**
-     * 检查指定分身的独立隔离包是否已安装到手机系统，且已包含最新 v1.4.0 网络与登录修复补丁
+     * 检查分身是否已安装并使用当前引擎版本。
      */
     fun isCloneInstalled(context: Context, instance: CloneInstance): Boolean {
         val clonePkg = getClonePackageName(instance.packageName, instance.instanceIndex)

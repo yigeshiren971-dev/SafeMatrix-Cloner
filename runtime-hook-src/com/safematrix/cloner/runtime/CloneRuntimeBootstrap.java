@@ -67,7 +67,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.3)
+ * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.4)
  *
  * 核心设计（「对内原包名 sOrigPkg + 对外分身包名 sClonePkg」双视图零冲突架构）：
  * 1. 应用层视图（Context.getPackageName / ApplicationInfo.packageName / PackageInfo.packageName /
@@ -86,7 +86,7 @@ import java.util.zip.ZipFile;
 public final class CloneRuntimeBootstrap {
 
     private static final String CONFIG_ASSET_PATH = "assets/ljm_clone_config.properties";
-    private static final String HEAL_MARKER_FILE = ".ljm_v112_healed";
+    private static final String HEAL_MARKER_FILE = ".ljm_v113_healed";
 
     private static final AtomicBoolean sHiddenApiBypassed = new AtomicBoolean(false);
     private static final AtomicBoolean sEarlyInited = new AtomicBoolean(false);
@@ -1058,7 +1058,7 @@ public final class CloneRuntimeBootstrap {
             cleanSafeModeAndCrashMarkers(new File(dataDir, "shared_prefs"));
             cleanSafeModeAndCrashMarkers(new File(dataDir, "files"));
 
-            // 4. 首次运行 v112 引擎时，清理旧版留下的无线保镖与 MTOP 失败缓存
+            // 4. 首次运行当前引擎时，清理旧版留下的无线保镖与 MTOP 失败缓存
             File marker = new File(dataDir, HEAL_MARKER_FILE);
             if (!marker.exists()) {
                 try {
@@ -1069,6 +1069,7 @@ public final class CloneRuntimeBootstrap {
                     new File(dataDir, ".ljm_v109_healed").delete();
                     new File(dataDir, ".ljm_v110_healed").delete();
                     new File(dataDir, ".ljm_v111_healed").delete();
+                    new File(dataDir, ".ljm_v112_healed").delete();
                 } catch (Throwable ignored) {
                 }
                 clearDirectoryChildren(new File(dataDir, "app_SGLib"));
