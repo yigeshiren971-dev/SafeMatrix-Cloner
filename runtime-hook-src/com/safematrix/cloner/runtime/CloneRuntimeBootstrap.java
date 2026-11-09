@@ -11,6 +11,7 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
+import android.content.ServiceConnection;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.ComponentInfo;
@@ -67,7 +68,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.5)
+ * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.6)
  *
  * 核心设计（「对内原包名 sOrigPkg + 对外分身包名 sClonePkg」双视图零冲突架构）：
  * 1. 应用层视图（Context.getPackageName / ApplicationInfo.packageName / PackageInfo.packageName /
@@ -86,7 +87,7 @@ import java.util.zip.ZipFile;
 public final class CloneRuntimeBootstrap {
 
     private static final String CONFIG_ASSET_PATH = "assets/ljm_clone_config.properties";
-    private static final String HEAL_MARKER_FILE = ".ljm_v114_healed";
+    private static final String HEAL_MARKER_FILE = ".ljm_v115_healed";
 
     private static final AtomicBoolean sHiddenApiBypassed = new AtomicBoolean(false);
     private static final AtomicBoolean sEarlyInited = new AtomicBoolean(false);
@@ -106,6 +107,10 @@ public final class CloneRuntimeBootstrap {
     private static volatile Object sCachedLoadedApk = null;
     private static volatile Field sCachedLoadedApkPkgField = null;
     private static volatile Method sSetProviderAuthorities;
+    private static volatile Field sNfcAdapterServiceField;
+
+    private static final String HEALTH_SERVICE_PACKAGE = "com.sec.android.app.shealth";
+    private static final String HEALTH_SERVICE_DESCRIPTOR = "com.samsung.android.sdk.healthdata.IHealth";
 
     private static volatile String sOrigPkg = "";
     private static volatile String sClonePkg = "";
@@ -1071,6 +1076,7 @@ public final class CloneRuntimeBootstrap {
                     new File(dataDir, ".ljm_v111_healed").delete();
                     new File(dataDir, ".ljm_v112_healed").delete();
                     new File(dataDir, ".ljm_v113_healed").delete();
+                    new File(dataDir, ".ljm_v114_healed").delete();
                 } catch (Throwable ignored) {
                 }
                 clearDirectoryChildren(new File(dataDir, "app_SGLib"));
@@ -1768,7 +1774,14 @@ public final class CloneRuntimeBootstrap {
                 }
 
                 @Override
+                public void onActivityPrePaused(Activity activity) {
+                    // 部分系统的 NFC 适配器会在服务重连后刷新静态 Binder。
+                    hookCachedNfcService();
+                }
+
+                @Override
                 public void onActivityPaused(Activity activity) {
+                    hookCachedNfcService();
                 }
 
                 @Override
@@ -2500,6 +2513,15 @@ public final class CloneRuntimeBootstrap {
         // Autofill 的异步 startSession 会校验 Activity 组件所属 UID。组件名不匹配时系统不回传结果，
         // 导致输入框在主线程等待 5 秒；仅在 Binder 边界转换组件名，保留应用侧的原包名视图。
         hookServiceBinder("autofill", "android.view.autofill.IAutoFillManager");
+        // 桌面组件同时校验 callingPackage 和 Provider 的 ComponentName；NFC 校验 ReaderMode 的调用包。
+        hookServiceBinder(Context.APPWIDGET_SERVICE, "com.android.internal.appwidget.IAppWidgetService");
+        if (hookServiceBinder(Context.NFC_SERVICE, "android.nfc.INfcAdapter")) {
+            try {
+                sNfcAdapterServiceField = findField(Class.forName("android.nfc.NfcAdapter"), "sService");
+                hookCachedNfcService();
+            } catch (Throwable ignored) {
+            }
+        }
 
         // 兼容在挂钩之前已经缓存了 IStorageManager 的系统版本。
         try {
@@ -2515,35 +2537,127 @@ public final class CloneRuntimeBootstrap {
         }
     }
 
+    private static void hookCachedNfcService() {
+        Field field = sNfcAdapterServiceField;
+        if (field == null) return;
+        try {
+            Object service = field.get(null);
+            if (service != null && !Proxy.isProxyClass(service.getClass())) {
+                field.set(null, wrapPackageIdentityService(field.getType(), service));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     @SuppressWarnings("unchecked")
-    private static synchronized void hookServiceBinder(String serviceName, String descriptor) {
+    private static synchronized boolean hookServiceBinder(String serviceName, String descriptor) {
         try {
             Class<?> managerClass = Class.forName("android.os.ServiceManager");
             Field cacheField = findField(managerClass, "sCache");
-            if (cacheField == null) return;
+            if (cacheField == null) return false;
             Map<String, IBinder> cache = (Map<String, IBinder>) cacheField.get(null);
-            if (cache == null) return;
+            if (cache == null) return false;
             IBinder cached = cache.get(serviceName);
             if (cached != null && Proxy.isProxyClass(cached.getClass())
-                    && Proxy.getInvocationHandler(cached) instanceof ServiceBinderHandler) return;
+                    && Proxy.getInvocationHandler(cached) instanceof ServiceBinderHandler) return true;
 
             Method getService = managerClass.getDeclaredMethod("getService", String.class);
             getService.setAccessible(true);
             IBinder binder = (IBinder) getService.invoke(null, serviceName);
-            if (binder == null) return;
-            Class<?> stub = Class.forName(descriptor + "$Stub");
-            Method asInterface = stub.getDeclaredMethod("asInterface", IBinder.class);
-            asInterface.setAccessible(true);
-            Object service = asInterface.invoke(null, binder);
-            if (service == null) return;
-            Object proxy = wrapPackageIdentityService(Class.forName(descriptor), service);
-            IBinder binderProxy = (IBinder) Proxy.newProxyInstance(IBinder.class.getClassLoader(),
-                    new Class<?>[]{IBinder.class}, new ServiceBinderHandler(binder, descriptor, proxy));
+            if (binder == null) return false;
+            IBinder binderProxy = wrapServiceBinder(binder, descriptor, managerClass.getClassLoader());
+            if (binderProxy == binder) return false;
             // ServiceManager 无锁读缓存；替换快照，避免并发读到正在修改的 ArrayMap。
             Map<String, IBinder> updatedCache = new HashMap<>(cache);
             updatedCache.put(serviceName, binderProxy);
             cacheField.set(null, updatedCache);
+            return true;
         } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static IBinder wrapServiceBinder(IBinder binder, String descriptor, ClassLoader loader)
+            throws ReflectiveOperationException {
+        Class<?> iface = Class.forName(descriptor, false, loader);
+        Class<?> stub = Class.forName(descriptor + "$Stub", false, loader);
+        Method asInterface = stub.getDeclaredMethod("asInterface", IBinder.class);
+        asInterface.setAccessible(true);
+        Object service = asInterface.invoke(null, binder);
+        if (service == null) return binder;
+        Object proxy = wrapPackageIdentityService(iface, service);
+        return (IBinder) Proxy.newProxyInstance(IBinder.class.getClassLoader(),
+                new Class<?>[]{IBinder.class}, new ServiceBinderHandler(binder, descriptor, proxy));
+    }
+
+    /** SDK 直连的服务不经过 ServiceManager。保留系统的原始连接记录，仅包装交给 SDK 的 Binder。 */
+    private static void hookHealthServiceConnection(Object[] args) {
+        Object connection = null;
+        boolean healthTarget = false;
+        for (Object arg : args) {
+            if (arg instanceof Intent) {
+                Intent intent = (Intent) arg;
+                ComponentName component = intent.getComponent();
+                healthTarget = HEALTH_SERVICE_PACKAGE.equals(component == null
+                        ? intent.getPackage() : component.getPackageName());
+            } else if (arg instanceof IInterface
+                    && "android.app.LoadedApk$ServiceDispatcher$InnerConnection".equals(arg.getClass().getName())) {
+                connection = arg;
+            }
+        }
+        if (!healthTarget || connection == null) return;
+        try {
+            Field dispatcherField = findField(connection.getClass(), "mDispatcher");
+            if (dispatcherField == null) return;
+            Object ref = dispatcherField.get(connection);
+            Object dispatcher = ref instanceof WeakReference ? ((WeakReference<?>) ref).get() : null;
+            if (dispatcher == null) return;
+            Field callbackField = findField(dispatcher.getClass(), "mConnection");
+            if (callbackField == null) return;
+            synchronized (dispatcher) {
+                Object callback = callbackField.get(dispatcher);
+                if (callback instanceof ServiceConnection && !(callback instanceof HealthServiceConnection)) {
+                    callbackField.set(dispatcher, new HealthServiceConnection((ServiceConnection) callback));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static final class HealthServiceConnection implements ServiceConnection {
+        private final ServiceConnection delegate;
+
+        HealthServiceConnection(ServiceConnection delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder binder) {
+            IBinder service = binder;
+            try {
+                if (HEALTH_SERVICE_PACKAGE.equals(name.getPackageName())
+                        && HEALTH_SERVICE_DESCRIPTOR.equals(binder.getInterfaceDescriptor())) {
+                    service = wrapServiceBinder(binder, HEALTH_SERVICE_DESCRIPTOR,
+                            delegate.getClass().getClassLoader());
+                }
+            } catch (Throwable ignored) {
+            }
+            delegate.onServiceConnected(name, service);
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            delegate.onServiceDisconnected(name);
+        }
+
+        @Override
+        public void onBindingDied(ComponentName name) {
+            delegate.onBindingDied(name);
+        }
+
+        @Override
+        public void onNullBinding(ComponentName name) {
+            delegate.onNullBinding(name);
         }
     }
 
@@ -3832,6 +3946,9 @@ public final class CloneRuntimeBootstrap {
 
             try {
                 if (args != null) {
+                    if (name.startsWith("bindService") || name.startsWith("bindIsolatedService")) {
+                        hookHealthServiceConnection(args);
+                    }
                     for (int i = 0; i < args.length; i++) {
                         Object arg = args[i];
                         if (arg instanceof String) {
