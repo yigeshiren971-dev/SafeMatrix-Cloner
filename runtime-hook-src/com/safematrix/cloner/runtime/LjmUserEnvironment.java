@@ -30,14 +30,27 @@ public final class LjmUserEnvironment extends Environment.UserEnvironment {
 
     private File getExternalBaseDir() {
         try {
-            File ext = Environment.getExternalStorageDirectory();
-            if (ext != null && !ext.getPath().isEmpty()) {
-                return ext;
+            File[] dirs = getExternalDirs();
+            if (dirs != null && dirs.length > 0 && dirs[0] != null && !dirs[0].getPath().isEmpty()) {
+                return dirs[0];
             }
         } catch (Throwable ignored) {
         }
         int uid = mUserId >= 0 ? mUserId : 0;
         return new File("/storage/emulated/" + uid);
+    }
+
+    @Override
+    public File[] getExternalDirs() {
+        try {
+            File[] dirs = super.getExternalDirs();
+            if (dirs != null && dirs.length > 0 && dirs[0] != null) {
+                return dirs;
+            }
+        } catch (Throwable ignored) {
+        }
+        int uid = mUserId >= 0 ? mUserId : 0;
+        return new File[]{new File("/storage/emulated/" + uid)};
     }
 
     private File[] buildAppSubDir(String topFolder, String packageName, String subFolder) {
