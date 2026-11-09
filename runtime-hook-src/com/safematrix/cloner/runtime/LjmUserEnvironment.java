@@ -1,98 +1,84 @@
 package com.safematrix.cloner.runtime;
 
 import android.os.Environment;
-
 import java.io.File;
-import java.lang.reflect.Method;
 
 /**
- * 灵境矩阵 · 外部存储路径透明重定向器 (LjmUserEnvironment)
- *
- * 继承 AOSP {@code android.os.Environment.UserEnvironment} 并接管 {@code Environment.sCurrentUser}。
- * 当分身内的业务代码、图片库（Phenix/Fresco/Glide）、AVFS 缓存或日志模块调用：
- * - {@code context.getExternalFilesDir(type)}
- * - {@code context.getExternalFilesDirs(type)}
- * - {@code context.getExternalCacheDir()}
- * - {@code context.getObbDir()}
- * - {@code context.getExternalMediaDirs()}
- * 时，{@code ContextImpl} 内部会以 {@code getPackageName()}（已被还原为原包名 {@code sOrigPkg}）
- * 调用 {@code Environment.sCurrentUser.buildExternalStorageApp*Dirs(packageName)}。
- *
- * 在 Android 10~15 (Scoped Storage / FUSE) 下，分身 UID 无权在 {@code /storage/emulated/0/Android/data/<sOrigPkg>}
- * 下创建目录，若不拦截会导致 {@code getExternalFilesDir} 返回 {@code null}，引发后台初始化线程 NPE 崩溃并永久卡在启动页。
- * 本类将传入的 {@code sOrigPkg} 自动映射为当前分身真实包名 {@code sClonePkg}，使其 100% 落在分身合法拥有的
- * {@code /storage/emulated/0/Android/data/<sClonePkg>} 目录中。
+ * 代理 Environment.UserEnvironment，在 ContextImpl 调用 getExternalFilesDirs / getExternalCacheDirs / getObbDirs 时，
+ * 将传入的伪装原包名 (sOrigPkg) 自动重定向为当前分身的真实隔离包名 (sClonePkg)，
+ * 并直接基于公开路径构造 File[]（彻底避免在 Android 11~15 上调用隐藏 super 方法触发 NoSuchMethodError 或返回空数组导致 NPE 闪退）。
  */
-public class LjmUserEnvironment extends Environment.UserEnvironment {
+public final class LjmUserEnvironment extends Environment.UserEnvironment {
 
-    private final Object mOrigDelegate;
+    private final int mUserId;
 
-    public LjmUserEnvironment(int userId, Object origDelegate) {
+    public LjmUserEnvironment(int userId) {
         super(userId);
-        this.mOrigDelegate = origDelegate;
+        this.mUserId = userId;
+    }
+
+    private static String mapPkg(String packageName) {
+        String orig = CloneRuntimeBootstrap.getOrigPackageName();
+        String clone = CloneRuntimeBootstrap.getClonePackageName();
+        if (orig != null && !orig.isEmpty() && clone != null && !clone.isEmpty()) {
+            if (orig.equals(packageName)) {
+                return clone;
+            }
+        }
+        return packageName;
+    }
+
+    private File getExternalBaseDir() {
+        try {
+            File ext = Environment.getExternalStorageDirectory();
+            if (ext != null && !ext.getPath().isEmpty()) {
+                return ext;
+            }
+        } catch (Throwable ignored) {
+        }
+        int uid = mUserId >= 0 ? mUserId : 0;
+        return new File("/storage/emulated/" + uid);
+    }
+
+    private File[] buildAppSubDir(String topFolder, String packageName, String subFolder) {
+        String mapped = mapPkg(packageName);
+        if (mapped == null || mapped.isEmpty()) {
+            mapped = CloneRuntimeBootstrap.getClonePackageName();
+        }
+        File base = getExternalBaseDir();
+        File pkgDir = new File(new File(base, "Android/" + topFolder), mapped);
+        File target = (subFolder == null || subFolder.isEmpty()) ? pkgDir : new File(pkgDir, subFolder);
+        try {
+            if (!target.exists()) {
+                target.mkdirs();
+            }
+        } catch (Throwable ignored) {
+        }
+        return new File[]{target};
     }
 
     @Override
     public File[] buildExternalStorageAppDataDirs(String packageName) {
-        String mapped = CloneRuntimeBootstrap.mapPackageForExternalStorage(packageName);
-        try {
-            return super.buildExternalStorageAppDataDirs(mapped);
-        } catch (Throwable t) {
-            return invokeFallback("buildExternalStorageAppDataDirs", mapped);
-        }
+        return buildAppSubDir("data", packageName, null);
     }
 
     @Override
     public File[] buildExternalStorageAppMediaDirs(String packageName) {
-        String mapped = CloneRuntimeBootstrap.mapPackageForExternalStorage(packageName);
-        try {
-            return super.buildExternalStorageAppMediaDirs(mapped);
-        } catch (Throwable t) {
-            return invokeFallback("buildExternalStorageAppMediaDirs", mapped);
-        }
+        return buildAppSubDir("media", packageName, null);
     }
 
     @Override
     public File[] buildExternalStorageAppObbDirs(String packageName) {
-        String mapped = CloneRuntimeBootstrap.mapPackageForExternalStorage(packageName);
-        try {
-            return super.buildExternalStorageAppObbDirs(mapped);
-        } catch (Throwable t) {
-            return invokeFallback("buildExternalStorageAppObbDirs", mapped);
-        }
+        return buildAppSubDir("obb", packageName, null);
     }
 
     @Override
     public File[] buildExternalStorageAppFilesDirs(String packageName) {
-        String mapped = CloneRuntimeBootstrap.mapPackageForExternalStorage(packageName);
-        try {
-            return super.buildExternalStorageAppFilesDirs(mapped);
-        } catch (Throwable t) {
-            return invokeFallback("buildExternalStorageAppFilesDirs", mapped);
-        }
+        return buildAppSubDir("data", packageName, "files");
     }
 
     @Override
     public File[] buildExternalStorageAppCacheDirs(String packageName) {
-        String mapped = CloneRuntimeBootstrap.mapPackageForExternalStorage(packageName);
-        try {
-            return super.buildExternalStorageAppCacheDirs(mapped);
-        } catch (Throwable t) {
-            return invokeFallback("buildExternalStorageAppCacheDirs", mapped);
-        }
-    }
-
-    private File[] invokeFallback(String methodName, String mappedPkg) {
-        if (mOrigDelegate == null) return new File[0];
-        try {
-            Method m = mOrigDelegate.getClass().getDeclaredMethod(methodName, String.class);
-            m.setAccessible(true);
-            Object res = m.invoke(mOrigDelegate, mappedPkg);
-            if (res instanceof File[]) {
-                return (File[]) res;
-            }
-        } catch (Throwable ignored) {
-        }
-        return new File[0];
+        return buildAppSubDir("data", packageName, "cache");
     }
 }

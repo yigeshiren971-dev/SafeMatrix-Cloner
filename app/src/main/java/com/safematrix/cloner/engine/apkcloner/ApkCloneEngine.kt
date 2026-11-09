@@ -37,7 +37,7 @@ import java.util.zip.ZipOutputStream
  */
 object ApkCloneEngine {
 
-    private const val ENGINE_PATCH_VERSION = 108
+    private const val ENGINE_PATCH_VERSION = 109
     private const val RUNTIME_HOOK_ASSET_NAME = "ljm_runtime_hook.dex"
     private const val CLONE_CONFIG_ENTRY_NAME = "assets/ljm_clone_config.properties"
 
@@ -165,7 +165,18 @@ object ApkCloneEngine {
                     }
                 }
             } ?: run {
-                // 从原版宿主包查询真正的 Launcher Activity 类名，并映射到分身包名（避免误取第一个内部 SDK Activity 导致白屏/卡死）
+                // 从已安装分身包的 assets/ljm_clone_config.properties 读取编译期记录的真实 Launcher Activity 类名
+                val configuredLauncher = readConfiguredLauncherActivity(pm, clonePkg)
+                if (configuredLauncher.isNotEmpty()) {
+                    Intent(Intent.ACTION_MAIN).apply {
+                        addCategory(Intent.CATEGORY_LAUNCHER)
+                        setClassName(clonePkg, configuredLauncher)
+                    }
+                } else {
+                    null
+                }
+            } ?: run {
+                // 从原版宿主包查询真正的 Launcher Activity 类名，并映射到分身包名（避免误取第一个内部 SDK Activity 导致黑屏）
                 val origLaunch = pm.getLaunchIntentForPackage(instance.packageName)
                 val origComp = origLaunch?.component
                 if (origComp != null && origComp.className.isNotEmpty()) {
@@ -177,14 +188,15 @@ object ApkCloneEngine {
                     null
                 }
             } ?: run {
-                val queryMain = Intent(Intent.ACTION_MAIN, null).apply {
-                    setPackage(clonePkg)
-                }
-                val resolve = pm.queryIntentActivities(queryMain, 0).firstOrNull()
-                resolve?.let {
+                // 使用系统 cmd package resolve-activity 兜底解析（规避部分 ROM 对宿主查询分身包的过滤）
+                val resolvedComp = resolveLauncherViaShell(clonePkg)
+                if (resolvedComp != null) {
                     Intent(Intent.ACTION_MAIN).apply {
-                        setClassName(clonePkg, it.activityInfo.name)
+                        addCategory(Intent.CATEGORY_LAUNCHER)
+                        component = resolvedComp
                     }
+                } else {
+                    null
                 }
             }
 
@@ -200,6 +212,61 @@ object ApkCloneEngine {
             }
         } catch (t: Throwable) {
             Result.failure(t)
+        }
+    }
+
+    private fun readConfiguredLauncherActivity(pm: PackageManager, clonePkg: String): String {
+        try {
+            val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(clonePkg, PackageManager.ApplicationInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(clonePkg, 0)
+            }
+            try {
+                val res = pm.getResourcesForApplication(appInfo)
+                res.assets.open("ljm_clone_config.properties").use { stream ->
+                    val props = Properties()
+                    props.load(stream)
+                    val act = props.getProperty("launcherActivity", "").trim()
+                    if (act.isNotEmpty()) return act
+                }
+            } catch (_: Throwable) {
+            }
+            val apkPath = appInfo.sourceDir ?: return ""
+            val apkFile = File(apkPath)
+            if (apkFile.exists()) {
+                ZipFile(apkFile).use { zip ->
+                    val entry = zip.getEntry(CLONE_CONFIG_ENTRY_NAME) ?: return ""
+                    val props = Properties()
+                    zip.getInputStream(entry).use { props.load(it) }
+                    return props.getProperty("launcherActivity", "").trim()
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return ""
+    }
+
+    private fun resolveLauncherViaShell(clonePkg: String): android.content.ComponentName? {
+        return try {
+            val proc = Runtime.getRuntime().exec(
+                arrayOf(
+                    "sh",
+                    "-c",
+                    "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $clonePkg"
+                )
+            )
+            val lines = proc.inputStream.bufferedReader().readLines()
+            proc.waitFor()
+            val compLine = lines.lastOrNull { it.contains("/") && !it.startsWith("priority=") }?.trim()
+            if (!compLine.isNullOrEmpty()) {
+                android.content.ComponentName.unflattenFromString(compLine)
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -232,7 +299,7 @@ object ApkCloneEngine {
             val outDir = File(context.cacheDir, "clones_apk").apply { mkdirs() }
             // 清理旧版本引擎生成的缓存 APK
             File(outDir, "${clonePkg}.apk").delete()
-            for (oldVer in 104..107) {
+            for (oldVer in 104..108) {
                 File(outDir, "${clonePkg}_v${oldVer}.apk").delete()
                 File(outDir, "${clonePkg}_v${oldVer}_unsigned.apk").delete()
             }
@@ -272,6 +339,7 @@ object ApkCloneEngine {
                 context = context,
                 sourceApks = sourceApks,
                 baseApkPath = baseApkFile.absolutePath,
+                origNativeLibDir = appInfo.nativeLibraryDir.orEmpty(),
                 unsignedOutFile = unsignedApkFile,
                 origPkg = origPkg,
                 newPkg = clonePkg,
@@ -476,6 +544,7 @@ object ApkCloneEngine {
         context: Context,
         sourceApks: List<File>,
         baseApkPath: String,
+        origNativeLibDir: String,
         unsignedOutFile: File,
         origPkg: String,
         newPkg: String,
@@ -606,6 +675,46 @@ object ApkCloneEngine {
                     }
                 }
 
+                // 补齐源应用独立 nativeLibraryDir 下可能未包含在 APK 内的 .so 动态库
+                if (origNativeLibDir.isNotBlank()) {
+                    try {
+                        val libDir = File(origNativeLibDir)
+                        if (libDir.exists() && libDir.isDirectory) {
+                            val abiFolder = when {
+                                origNativeLibDir.contains("arm64") || origNativeLibDir.endsWith("/arm64") -> "arm64-v8a"
+                                origNativeLibDir.contains("x86_64") -> "x86_64"
+                                origNativeLibDir.contains("x86") -> "x86"
+                                else -> "armeabi-v7a"
+                            }
+                            val alreadyHasSoByName = HashSet<String>()
+                            for (w in writtenEntries) {
+                                if (w.startsWith("lib/") && w.endsWith(".so")) {
+                                    alreadyHasSoByName.add(w.substringAfterLast('/'))
+                                }
+                            }
+                            libDir.listFiles()?.forEach { soFile ->
+                                if (soFile.isFile && soFile.name.endsWith(".so") && !alreadyHasSoByName.contains(soFile.name)) {
+                                    val entryName = "lib/$abiFolder/${soFile.name}"
+                                    if (writtenEntries.add(entryName)) {
+                                        val soEntry = ZipEntry(entryName).apply {
+                                            method = ZipEntry.DEFLATED
+                                        }
+                                        zos.putNextEntry(soEntry)
+                                        soFile.inputStream().buffered().use { input ->
+                                            var read: Int
+                                            while (input.read(buffer).also { read = it } != -1) {
+                                                zos.write(buffer, 0, read)
+                                            }
+                                        }
+                                        zos.closeEntry()
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+
                 // 注入运行时签名与缓存自愈引擎 DEX（置于首个连续未占用的 classes<N>.dex 槽位，确保 ART 100% 加载）
                 onProgress?.invoke("正在注入登录签名与缓存自愈引擎...")
                 val hookDexBytes = context.assets.open(RUNTIME_HOOK_ASSET_NAME).use { it.readBytes() }
@@ -626,6 +735,7 @@ object ApkCloneEngine {
                 // 写入当前分身运行时配置文件 assets/ljm_clone_config.properties
                 val detectedOrigPkg = manifestPatchResult?.detectedOrigPkg?.ifBlank { origPkg } ?: origPkg
                 val origFactory = manifestPatchResult?.origAppComponentFactory.orEmpty()
+                val launcherAct = manifestPatchResult?.launcherActivityName.orEmpty()
                 val authMapStr = manifestPatchResult?.authorityMap
                     ?.entries
                     ?.joinToString("||") { "${it.key}=${it.value}" }
@@ -643,7 +753,9 @@ object ApkCloneEngine {
                     setProperty("cloneIndex", instanceIndex.toString())
                     setProperty("origSigHex", origSigHex)
                     setProperty("origSourceDir", baseApkPath)
+                    setProperty("origNativeLibDir", origNativeLibDir)
                     setProperty("origAppComponentFactory", origFactory)
+                    setProperty("launcherActivity", launcherAct)
                     setProperty("virtualAndroidId", generateVirtualAndroidId(detectedOrigPkg, instanceIndex))
                     setProperty("authorityMap", authMapStr)
                     setProperty("permissionMap", permMapStr)

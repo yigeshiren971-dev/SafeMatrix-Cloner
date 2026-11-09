@@ -69,9 +69,9 @@ enum IPACloneEngine {
         let isolatedScheme = "ljm\(cloneIndex)-\(shortTag.lowercased().filter { $0.isLetter || $0.isNumber })"
 
         // 1. Rewrite Bundle Identifier & Display Name for OS-level sandbox & IDFV isolation
+        // Keep CFBundleName unchanged so Swift module / Storyboard / SceneDelegate class resolution never black-screens!
         plistDict["CFBundleIdentifier"] = clonedBundleId
         plistDict["CFBundleDisplayName"] = finalCustomName
-        plistDict["CFBundleName"] = finalCustomName
         plistDict.removeValue(forKey: "UISupportedDevices")
 
         // 2. Inject dedicated URL Scheme so LingJing Matrix can launch this exact clone instance
@@ -109,7 +109,7 @@ enum IPACloneEngine {
             "clonedBundleId": clonedBundleId,
             "isolatedScheme": isolatedScheme,
             "virtualVendorId": UUID().uuidString,
-            "engineVersion": "1.8.0",
+            "engineVersion": "1.9.0",
             "createdAt": ISO8601DateFormatter().string(from: Date())
         ]
         if let profileData = try? JSONSerialization.data(withJSONObject: profileDict, options: [.prettyPrinted]) {
@@ -157,6 +157,45 @@ enum IPACloneEngine {
         let alignedCmdSize = (rawCmdSize + 7) & ~7
 
         guard insertOffset + alignedCmdSize < data.count else { return }
+
+        // Scan existing load commands to ensure we don't duplicate LC_LOAD_WEAK_DYLIB or overwrite any Mach-O section
+        var cmdOffset = headerSize
+        var minSectionOffset = data.count
+        for _ in 0..<ncmds {
+            guard cmdOffset + 8 <= data.count else { return }
+            let cmd = readUInt32LE(data, offset: cmdOffset)
+            let cmdsize = Int(readUInt32LE(data, offset: cmdOffset + 4))
+            guard cmdsize >= 8, cmdOffset + cmdsize <= data.count else { return }
+
+            // LC_LOAD_DYLIB (0x0C) or LC_LOAD_WEAK_DYLIB (0x80000018)
+            if (cmd == 0x0C || cmd == 0x80000018), cmdsize > 24 {
+                let strOffset = Int(readUInt32LE(data, offset: cmdOffset + 8))
+                if strOffset >= 24, strOffset < cmdsize {
+                    let strSlice = data[(cmdOffset + strOffset)..<(cmdOffset + cmdsize)]
+                    if let existingName = String(bytes: strSlice.prefix(while: { $0 != 0 }), encoding: .utf8),
+                       existingName == dylibInstallName {
+                        return
+                    }
+                }
+            }
+
+            // LC_SEGMENT_64 = 0x19
+            if cmd == 0x19, cmdsize >= 72 {
+                let nsects = Int(readUInt32LE(data, offset: cmdOffset + 64))
+                var sectOffset = cmdOffset + 72
+                for _ in 0..<nsects {
+                    guard sectOffset + 80 <= cmdOffset + cmdsize else { break }
+                    let fileOff = Int(readUInt32LE(data, offset: sectOffset + 48))
+                    if fileOff > 0 && fileOff < minSectionOffset {
+                        minSectionOffset = fileOff
+                    }
+                    sectOffset += 80
+                }
+            }
+            cmdOffset += cmdsize
+        }
+
+        guard insertOffset + alignedCmdSize + 16 <= minSectionOffset else { return }
 
         // Verify the padding area immediately after existing load commands is all zero
         for i in 0..<alignedCmdSize {

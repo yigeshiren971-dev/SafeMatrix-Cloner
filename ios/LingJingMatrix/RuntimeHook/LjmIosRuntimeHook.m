@@ -60,7 +60,7 @@ static NSURL *ljm_hooked_containerURLForAppGroup(id self, SEL _cmd, NSString *gr
 }
 
 static id ljm_hooked_userDefaultsInitWithSuiteName(id self, SEL _cmd, NSString *suitename) {
-    if (suitename != nil && suitename.length > 0) {
+    if (suitename != nil && suitename.length > 0 && ![suitename hasPrefix:@"ljm.suite."]) {
         NSString *isolatedSuite = [NSString stringWithFormat:@"ljm.suite.%@", suitename];
         if (sOrigUserDefaultsInitWithSuiteIMP != NULL) {
             return sOrigUserDefaultsInitWithSuiteIMP(self, _cmd, isolatedSuite);
@@ -89,8 +89,9 @@ static void ljm_heal_ios_sandbox_directories(void) {
         }
     }
 
-    NSString *marker = [home stringByAppendingPathComponent:@"Documents/.ljm_v108_healed"];
+    NSString *marker = [home stringByAppendingPathComponent:@"Documents/.ljm_v109_healed"];
     if (![fm fileExistsAtPath:marker]) {
+        [fm removeItemAtPath:[home stringByAppendingPathComponent:@"Documents/.ljm_v108_healed"] error:nil];
         NSString *cachesDir = [home stringByAppendingPathComponent:@"Library/Caches"];
         NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:cachesDir error:nil];
         for (NSString *item in items) {
@@ -99,7 +100,7 @@ static void ljm_heal_ios_sandbox_directories(void) {
                 [fm removeItemAtPath:[cachesDir stringByAppendingPathComponent:item] error:nil];
             }
         }
-        [@"108" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"109" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
 }
 

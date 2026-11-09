@@ -31,6 +31,7 @@ import android.os.Looper;
 import android.os.Message;
 import android.os.Parcel;
 import android.os.Parcelable;
+import android.os.PersistableBundle;
 import android.os.Process;
 import android.provider.Settings;
 import android.view.Window;
@@ -80,7 +81,7 @@ import java.util.zip.ZipFile;
 public final class CloneRuntimeBootstrap {
 
     private static final String CONFIG_ASSET_PATH = "assets/ljm_clone_config.properties";
-    private static final String HEAL_MARKER_FILE = ".ljm_v108_healed";
+    private static final String HEAL_MARKER_FILE = ".ljm_v109_healed";
 
     private static final AtomicBoolean sHiddenApiBypassed = new AtomicBoolean(false);
     private static final AtomicBoolean sEarlyInited = new AtomicBoolean(false);
@@ -88,14 +89,17 @@ public final class CloneRuntimeBootstrap {
     private static final AtomicBoolean sInstalled = new AtomicBoolean(false);
     private static final AtomicBoolean sStorageHealed = new AtomicBoolean(false);
     private static final AtomicBoolean sCreatorHooked = new AtomicBoolean(false);
-    private static final AtomicBoolean sLifecycleRegistered = new AtomicBoolean(false);
     private static final AtomicBoolean sHandlerHooked = new AtomicBoolean(false);
+    private static final AtomicBoolean sInstrumentationHooked = new AtomicBoolean(false);
+    private static final Set<Application> sLifecycleRegisteredApps =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Application, Boolean>()));
 
     private static volatile String sOrigPkg = "";
     private static volatile String sClonePkg = "";
     private static volatile String sCloneSuffix = "";
     private static volatile String sOrigSigHex = "";
     private static volatile String sOrigSourceDir = "";
+    private static volatile String sOrigNativeLibDir = "";
     private static volatile String sOrigAppComponentFactory = "";
     private static volatile String sVirtualAndroidId = "";
     private static volatile String sAppDataDir = "";
@@ -127,13 +131,12 @@ public final class CloneRuntimeBootstrap {
     }
 
     /**
-     * 豁免 Android 9 ~ 15 (API 28 ~ 35) 的 Hidden API (blacklist / max-target-r / max-target-s / max-target-t) 反射限制。
-     * 确保 Process.setArgV0、ContextImpl.mAttributionSource、Environment.sCurrentUser、SigningInfo.mSigningDetails 等反射 100% 成功。
+     * 安全豁免 Android 9 ~ 15 (API 28 ~ 35) 的 Hidden API 反射限制。
+     * 仅使用零崩溃风险的元反射方案，彻底移除直接篡改 ArtMethod 裸指针的 Unsafe 扫描（防止 Android 11~15 SIGSEGV 闪退）。
      */
     private static void bypassHiddenApiRestrictions() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return;
         if (!sHiddenApiBypassed.compareAndSet(false, true)) return;
-        // 策略 1: 元反射 (Meta-reflection) 调用 VMRuntime.getRuntime().setHiddenApiExemptions(new String[]{"L"})
         try {
             Method forName = Class.class.getDeclaredMethod("forName", String.class);
             Method getDeclaredMethod = Class.class.getDeclaredMethod(
@@ -147,86 +150,7 @@ public final class CloneRuntimeBootstrap {
             setExemptions.setAccessible(true);
             Object vmRuntime = getRuntime.invoke(null);
             setExemptions.invoke(vmRuntime, new Object[]{new String[]{"L"}});
-            return;
         } catch (Throwable ignored) {
-        }
-        // 策略 2: Android 11 ~ 15 (API 30+) 通过 sun.misc.Unsafe 扫描 VMRuntime 的 ArtMethod 数组定位 setHiddenApiExemptions
-        try {
-            Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
-            Field theUnsafeField = null;
-            for (Field f : unsafeClass.getDeclaredFields()) {
-                if (f.getType() == unsafeClass && Modifier.isStatic(f.getModifiers())) {
-                    f.setAccessible(true);
-                    theUnsafeField = f;
-                    break;
-                }
-            }
-            if (theUnsafeField == null) return;
-            Object unsafe = theUnsafeField.get(null);
-            if (unsafe == null) return;
-
-            Method objectFieldOffset = unsafeClass.getDeclaredMethod("objectFieldOffset", Field.class);
-            Method getLong = unsafeClass.getDeclaredMethod("getLong", Object.class, long.class);
-            Method putLong = unsafeClass.getDeclaredMethod("putLong", Object.class, long.class, long.class);
-
-            Class<?> vmRuntimeClass = Class.forName("dalvik.system.VMRuntime");
-            Field methodsField = Class.class.getDeclaredField("methods");
-            long methodsOffset = (Long) objectFieldOffset.invoke(unsafe, methodsField);
-            long methodsPtr = (Long) getLong.invoke(unsafe, vmRuntimeClass, methodsOffset);
-            if (methodsPtr == 0L) return;
-
-            Method stubA = HelperStub.class.getDeclaredMethod("a");
-            Method stubB = HelperStub.class.getDeclaredMethod("b");
-            Field artMethodField = Method.class.getSuperclass().getDeclaredField("artMethod");
-            long artMethodOffset = (Long) objectFieldOffset.invoke(unsafe, artMethodField);
-
-            long addrA = (Long) getLong.invoke(unsafe, stubA, artMethodOffset);
-            long addrB = (Long) getLong.invoke(unsafe, stubB, artMethodOffset);
-            long artMethodSize = Math.abs(addrB - addrA);
-            if (artMethodSize <= 0 || artMethodSize > 128) return;
-
-            long firstMethodAddr = methodsPtr + (Process.is64Bit() ? 8L : 4L);
-            // 进一步通过偏移对准 HelperStub.class.methods
-            long stubMethodsPtr = (Long) getLong.invoke(unsafe, HelperStub.class, methodsOffset);
-            if (stubMethodsPtr != 0L) {
-                long bias = Math.min(addrA, addrB) - stubMethodsPtr;
-                if (bias >= 0 && bias <= 32) {
-                    firstMethodAddr = methodsPtr + bias;
-                }
-            }
-
-            Object vmRuntime = null;
-            Method setExemptions = null;
-            for (int i = 0; i < 64; i++) {
-                long candidateArtMethod = firstMethodAddr + i * artMethodSize;
-                putLong.invoke(unsafe, stubA, artMethodOffset, candidateArtMethod);
-                String mName = stubA.getName();
-                if ("getRuntime".equals(mName) && stubA.getParameterTypes().length == 0) {
-                    stubA.setAccessible(true);
-                    vmRuntime = stubA.invoke(null);
-                } else if ("setHiddenApiExemptions".equals(mName) && stubA.getParameterTypes().length == 1) {
-                    setExemptions = stubB;
-                    putLong.invoke(unsafe, setExemptions, artMethodOffset, candidateArtMethod);
-                    setExemptions.setAccessible(true);
-                }
-                if (vmRuntime != null && setExemptions != null) {
-                    setExemptions.invoke(vmRuntime, new Object[]{new String[]{"L"}});
-                    break;
-                }
-            }
-            putLong.invoke(unsafe, stubA, artMethodOffset, addrA);
-            putLong.invoke(unsafe, stubB, artMethodOffset, addrB);
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private static final class HelperStub {
-        @SuppressWarnings("unused")
-        public static void a() {
-        }
-
-        @SuppressWarnings("unused")
-        public static void b() {
         }
     }
 
@@ -268,14 +192,51 @@ public final class CloneRuntimeBootstrap {
             if (!isConfigured()) {
                 return;
             }
+            if (aInfo != null) {
+                patchApplicationInfo(aInfo);
+            }
+            ensureNativeLibraryDirs(cl, aInfo);
             healDataDirectoriesAndLegacyState();
             ensureSystemHooksInstalled();
             Object activityThread = getActivityThread();
             if (activityThread != null) {
                 spoofProcessNameEarly(activityThread);
                 registerDualPackageKeysFromBoundApp(activityThread);
+                installInstrumentationHook(activityThread);
                 installActivityThreadHandlerObserver(activityThread);
                 fixAllKnownContextsAttribution(activityThread);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void ensureNativeLibraryDirs(ClassLoader cl, ApplicationInfo aInfo) {
+        if (cl == null) return;
+        try {
+            Field pathListField = findField(cl.getClass(), "pathList");
+            if (pathListField == null) return;
+            Object pathList = pathListField.get(cl);
+            if (pathList == null) return;
+
+            Field nativeDirsField = findField(pathList.getClass(), "nativeLibraryDirectories");
+            if (nativeDirsField != null) {
+                Object dirsObj = nativeDirsField.get(pathList);
+                if (dirsObj instanceof List) {
+                    List<File> dirs = (List<File>) dirsObj;
+                    if (aInfo != null && aInfo.nativeLibraryDir != null && !aInfo.nativeLibraryDir.isEmpty()) {
+                        File cloneLibDir = new File(aInfo.nativeLibraryDir);
+                        if (cloneLibDir.exists() && !dirs.contains(cloneLibDir)) {
+                            dirs.add(0, cloneLibDir);
+                        }
+                    }
+                    if (sOrigNativeLibDir != null && !sOrigNativeLibDir.isEmpty()) {
+                        File origLibDir = new File(sOrigNativeLibDir);
+                        if (origLibDir.exists() && origLibDir.canRead() && !dirs.contains(origLibDir)) {
+                            dirs.add(origLibDir);
+                        }
+                    }
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -303,6 +264,13 @@ public final class CloneRuntimeBootstrap {
                         setArgV0.invoke(null, mappedProcessName);
                     } catch (Throwable ignored) {
                     }
+                    Field appInfoField = findField(boundApp.getClass(), "appInfo");
+                    if (appInfoField != null) {
+                        ApplicationInfo appInfo = (ApplicationInfo) appInfoField.get(boundApp);
+                        if (appInfo != null) {
+                            patchApplicationInfo(appInfo);
+                        }
+                    }
                 }
             }
         } catch (Throwable ignored) {
@@ -322,6 +290,7 @@ public final class CloneRuntimeBootstrap {
             if (activityThread != null) {
                 fixAllKnownContextsAttribution(activityThread);
                 applyAppLayerPackageIdentity(activityThread);
+                installInstrumentationHook(activityThread);
                 installActivityThreadHandlerObserver(activityThread);
                 fixAllKnownContextsAttribution(activityThread);
             }
@@ -496,11 +465,45 @@ public final class CloneRuntimeBootstrap {
         }
     }
 
+    public static void onBeforeProviderInstantiate(ClassLoader cl, String className) {
+        try {
+            ensureInstalled(cl);
+            fixAllKnownContextsAttribution();
+            registerLocalProviderAliases();
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void onProviderInstantiated(String className) {
         try {
             earlyInit();
+            fixAllKnownContextsAttribution();
+            registerLocalProviderAliases();
         } catch (Throwable ignored) {
         }
+    }
+
+    public static void onProviderInstantiated(android.content.ContentProvider provider) {
+        try {
+            if (provider != null) {
+                Context ctx = provider.getContext();
+                if (ctx != null) {
+                    fixContextAttribution(ctx);
+                    ensureContextPackageManagerHooked(ctx);
+                    hookContextSystemServices(ctx);
+                }
+            }
+            fixAllKnownContextsAttribution();
+            registerLocalProviderAliases();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static String getOrigAppComponentFactoryName(ClassLoader cl) {
+        if (!sConfigLoaded.get()) {
+            loadConfigFromClassLoader(cl != null ? cl : CloneRuntimeBootstrap.class.getClassLoader());
+        }
+        return sOrigAppComponentFactory;
     }
 
     public static String getOrigAppComponentFactoryName() {
@@ -519,6 +522,14 @@ public final class CloneRuntimeBootstrap {
             return sClonePkg;
         }
         return packageName;
+    }
+
+    public static String getOrigPackageName() {
+        return sOrigPkg;
+    }
+
+    public static String getClonePackageName() {
+        return sClonePkg;
     }
 
     public static String getOrigPkg() {
@@ -581,6 +592,7 @@ public final class CloneRuntimeBootstrap {
         sCloneSuffix = props.getProperty("cloneSuffix", "").trim();
         sOrigSigHex = props.getProperty("origSigHex", "").trim();
         sOrigSourceDir = props.getProperty("origSourceDir", "").trim();
+        sOrigNativeLibDir = props.getProperty("origNativeLibDir", "").trim();
         sOrigAppComponentFactory = props.getProperty("origAppComponentFactory", "").trim();
         sVirtualAndroidId = props.getProperty("virtualAndroidId", "").trim();
 
@@ -666,11 +678,7 @@ public final class CloneRuntimeBootstrap {
                 return;
             }
             int userId = Process.myUid() / 100000;
-            Environment.UserEnvironment delegate =
-                    (curUser instanceof Environment.UserEnvironment)
-                            ? (Environment.UserEnvironment) curUser
-                            : null;
-            userField.set(null, new LjmUserEnvironment(userId, delegate));
+            userField.set(null, new LjmUserEnvironment(userId));
         } catch (Throwable ignored) {
         }
     }
@@ -828,13 +836,14 @@ public final class CloneRuntimeBootstrap {
             cleanSafeModeAndCrashMarkers(new File(dataDir, "shared_prefs"));
             cleanSafeModeAndCrashMarkers(new File(dataDir, "files"));
 
-            // 4. 首次运行 v108 引擎时，清理旧版留下的无线保镖与 MTOP 失败缓存
+            // 4. 首次运行 v109 引擎时，清理旧版留下的无线保镖与 MTOP 失败缓存
             File marker = new File(dataDir, HEAL_MARKER_FILE);
             if (!marker.exists()) {
                 try {
                     new File(dataDir, ".ljm_v105_healed").delete();
                     new File(dataDir, ".ljm_v106_healed").delete();
                     new File(dataDir, ".ljm_v107_healed").delete();
+                    new File(dataDir, ".ljm_v108_healed").delete();
                 } catch (Throwable ignored) {
                 }
                 clearDirectoryChildren(new File(dataDir, "app_SGLib"));
@@ -1104,6 +1113,9 @@ public final class CloneRuntimeBootstrap {
             Field initAppField = findField(activityThread.getClass(), "mInitialApplication");
             if (initAppField != null) {
                 Object app = initAppField.get(activityThread);
+                if (app instanceof Application) {
+                    registerActivityLifecycleIfNeeded((Application) app);
+                }
                 if (app instanceof Context) {
                     fixContextAttribution((Context) app);
                     ensureContextPackageManagerHooked((Context) app);
@@ -1162,6 +1174,9 @@ public final class CloneRuntimeBootstrap {
                 Object listObj = allAppsField.get(activityThread);
                 if (listObj instanceof List) {
                     for (Object appObj : new ArrayList<>((List) listObj)) {
+                        if (appObj instanceof Application) {
+                            registerActivityLifecycleIfNeeded((Application) appObj);
+                        }
                         if (appObj instanceof Context) {
                             fixContextAttribution((Context) appObj);
                             ensureContextPackageManagerHooked((Context) appObj);
@@ -1410,7 +1425,7 @@ public final class CloneRuntimeBootstrap {
     }
 
     private static void registerActivityLifecycleIfNeeded(Application app) {
-        if (app == null || !sLifecycleRegistered.compareAndSet(false, true)) return;
+        if (app == null || !sLifecycleRegisteredApps.add(app)) return;
         try {
             app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
                 @Override
@@ -1450,6 +1465,150 @@ public final class CloneRuntimeBootstrap {
                 }
             });
         } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 安全挂载轻量级 LjmInstrumentation（仅当 mInstrumentation 仍为系统原生 Instrumentation.class 时挂载，
+     * 若宿主已挂载 PanguInstrumentation 等自定义子类则保持其不变），
+     * 确保即使加固壳在 attachBaseContext / onCreate 中动态替换 Application，
+     * 每一个 Activity 在 onCreate / onStart / onResume 前后都能 100% 完成身份与窗口修复。
+     */
+    private static void installInstrumentationHook(Object activityThread) {
+        if (activityThread == null) return;
+        try {
+            Field instField = findField(activityThread.getClass(), "mInstrumentation");
+            if (instField == null) return;
+            Object curInst = instField.get(activityThread);
+            if (curInst == null || curInst instanceof LjmInstrumentation) return;
+            if (curInst.getClass() == Instrumentation.class) {
+                if (sInstrumentationHooked.compareAndSet(false, true)) {
+                    LjmInstrumentation wrapped = new LjmInstrumentation((Instrumentation) curInst);
+                    instField.set(activityThread, wrapped);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static final class LjmInstrumentation extends Instrumentation {
+        LjmInstrumentation(Instrumentation base) {
+            if (base != null) {
+                Field[] fields = Instrumentation.class.getDeclaredFields();
+                for (Field f : fields) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    try {
+                        f.setAccessible(true);
+                        f.set(this, f.get(base));
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+
+        @Override
+        public Application newApplication(ClassLoader cl, String className, Context context)
+                throws InstantiationException, IllegalAccessException, ClassNotFoundException {
+            try {
+                if (context != null) {
+                    fixContextAttribution(context);
+                    ensureContextPackageManagerHooked(context);
+                    hookContextSystemServices(context);
+                }
+                Object at = getActivityThread();
+                if (at != null) {
+                    applyAppLayerPackageIdentity(at);
+                    fixAllKnownContextsAttribution(at);
+                }
+            } catch (Throwable ignored) {
+            }
+            Application app = super.newApplication(cl, className, context);
+            try {
+                onApplicationInstantiated(app);
+            } catch (Throwable ignored) {
+            }
+            return app;
+        }
+
+        @Override
+        public void callApplicationOnCreate(Application app) {
+            try {
+                if (app != null) {
+                    onApplicationInstantiated(app);
+                    fixContextAttribution(app);
+                    ensureContextPackageManagerHooked(app);
+                    hookContextSystemServices(app);
+                }
+                fixAllKnownContextsAttribution();
+                registerLocalProviderAliases();
+            } catch (Throwable ignored) {
+            }
+            super.callApplicationOnCreate(app);
+            try {
+                fixAllKnownContextsAttribution();
+                Application curApp = getCurrentApplication();
+                if (curApp != null) {
+                    registerActivityLifecycleIfNeeded(curApp);
+                    fixContextAttribution(curApp);
+                    ensureContextPackageManagerHooked(curApp);
+                    hookContextSystemServices(curApp);
+                }
+                registerLocalProviderAliases();
+                hookWindowSession();
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override
+        public void callActivityOnCreate(Activity activity, Bundle icicle) {
+            try {
+                patchActivityIdentity(activity);
+            } catch (Throwable ignored) {
+            }
+            super.callActivityOnCreate(activity, icicle);
+            try {
+                patchActivityIdentity(activity);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override
+        public void callActivityOnCreate(Activity activity, Bundle icicle, PersistableBundle persistentState) {
+            try {
+                patchActivityIdentity(activity);
+            } catch (Throwable ignored) {
+            }
+            super.callActivityOnCreate(activity, icicle, persistentState);
+            try {
+                patchActivityIdentity(activity);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override
+        public void callActivityOnStart(Activity activity) {
+            try {
+                patchActivityIdentity(activity);
+            } catch (Throwable ignored) {
+            }
+            super.callActivityOnStart(activity);
+            try {
+                patchActivityIdentity(activity);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override
+        public void callActivityOnResume(Activity activity) {
+            try {
+                patchActivityIdentity(activity);
+            } catch (Throwable ignored) {
+            }
+            super.callActivityOnResume(activity);
+            try {
+                patchActivityIdentity(activity);
+            } catch (Throwable ignored) {
+            }
         }
     }
 

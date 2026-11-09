@@ -1,6 +1,5 @@
 package com.safematrix.cloner.runtime;
 
-import android.annotation.TargetApi;
 import android.app.Activity;
 import android.app.AppComponentFactory;
 import android.app.Application;
@@ -9,83 +8,95 @@ import android.content.BroadcastReceiver;
 import android.content.ContentProvider;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
-import android.os.Build;
 
 /**
- * 灵境矩阵 · 零侵入运行时启动拦截器 (LjmAppComponentFactory)
+ * 灵境矩阵 (LingJing Matrix) 注入到分身 APK AndroidManifest.xml 的入口 AppComponentFactory。
  *
- * 在分身进程启动的最早期（早于 Application.attachBaseContext、ContentProvider.onCreate 及任何第三方安全 SDK 初始化）：
- * 1. 解锁 Android 9~15 Hidden API 反射限制并完成 {@code Environment.sCurrentUser} 外部存储路径透明重定向；
- * 2. 拦截 {@code IPackageManager} / {@code IActivityManager} / {@code ServiceManager}，注入宿主官方正版签名证书；
- * 3. 在 {@code instantiateApplication} 前置钩子（{@code ContextImpl.createAppContext} 已完成赋权后）
- *    第一时间将包名与进程名恢复为原包名，彻底杜绝闪屏页卡死、「手机网络不太顺畅」及「需要清除缓存」问题。
+ * 执行时机（Android 9.0+ / API 28+）：
+ * 1. LoadedApk.createOrUpdateClassLoaderLocked -> instantiateClassLoader (最早时机，早于 Application 构造)
+ * 2. LoadedApk.makeApplication -> instantiateApplication (早于 Application.attachBaseContext & ContentProvider.onCreate)
+ * 3. ActivityThread.installProvider -> instantiateProvider (早于每个 ContentProvider.attachInfo & onCreate)
+ * 4. ActivityThread.performLaunchActivity -> instantiateActivity (早于 Activity.attach & Activity.onCreate)
  */
-@TargetApi(Build.VERSION_CODES.P)
 public class LjmAppComponentFactory extends AppComponentFactory {
 
     private volatile AppComponentFactory mOrigFactory;
-    private volatile boolean mOrigFactoryResolved = false;
-
-    static {
-        CloneRuntimeBootstrap.earlyInit();
-    }
+    private volatile boolean mOrigFactoryEmpty;
 
     public LjmAppComponentFactory() {
         super();
-        CloneRuntimeBootstrap.earlyInit();
     }
 
     private AppComponentFactory getOrigFactory(ClassLoader cl) {
-        if (mOrigFactoryResolved) {
+        if (mOrigFactory != null) {
             return mOrigFactory;
         }
+        if (mOrigFactoryEmpty) {
+            return null;
+        }
         synchronized (this) {
-            if (mOrigFactoryResolved) {
+            if (mOrigFactory != null) {
                 return mOrigFactory;
             }
-            String origName = CloneRuntimeBootstrap.getOrigAppComponentFactoryName();
-            if (origName != null && !origName.isEmpty()
-                    && !origName.equals(LjmAppComponentFactory.class.getName())) {
-                try {
+            if (mOrigFactoryEmpty) {
+                return null;
+            }
+            try {
+                String origName = CloneRuntimeBootstrap.getOrigAppComponentFactoryName(cl);
+                if (origName == null || origName.isEmpty()) {
+                    mOrigFactoryEmpty = true;
+                    return null;
+                }
+                if (!LjmAppComponentFactory.class.getName().equals(origName)) {
                     Class<?> clazz = Class.forName(origName, false, cl);
                     Object instance = clazz.getDeclaredConstructor().newInstance();
                     if (instance instanceof AppComponentFactory) {
                         mOrigFactory = (AppComponentFactory) instance;
                     }
-                } catch (Throwable ignored) {
+                } else {
+                    mOrigFactoryEmpty = true;
                 }
+            } catch (Throwable ignored) {
+                // 不锁死 mOrigFactoryEmpty，允许加固壳在后续阶段释放新 DEX 后重试加载
             }
-            mOrigFactoryResolved = true;
             return mOrigFactory;
         }
     }
 
     @Override
     public ClassLoader instantiateClassLoader(ClassLoader cl, ApplicationInfo aInfo) {
-        CloneRuntimeBootstrap.onClassLoaderReady(cl, aInfo);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            AppComponentFactory orig = getOrigFactory(cl);
-            if (orig != null) {
-                try {
-                    ClassLoader res = orig.instantiateClassLoader(cl, aInfo);
-                    CloneRuntimeBootstrap.onClassLoaderReady(res, aInfo);
-                    return res;
-                } catch (Throwable ignored) {
-                }
-            }
-            ClassLoader res = super.instantiateClassLoader(cl, aInfo);
-            CloneRuntimeBootstrap.onClassLoaderReady(res, aInfo);
-            return res;
+        ClassLoader activeCl = cl;
+        try {
+            CloneRuntimeBootstrap.onClassLoaderReady(cl, aInfo);
+        } catch (Throwable ignored) {
         }
-        return cl;
+        AppComponentFactory orig = getOrigFactory(cl);
+        if (orig != null) {
+            try {
+                ClassLoader customCl = orig.instantiateClassLoader(cl, aInfo);
+                if (customCl != null) {
+                    activeCl = customCl;
+                    try {
+                        CloneRuntimeBootstrap.onClassLoaderReady(activeCl, aInfo);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return activeCl;
+            } catch (Throwable ignored) {
+            }
+        }
+        return super.instantiateClassLoader(cl, aInfo);
     }
 
     @Override
     public Application instantiateApplication(ClassLoader cl, String className)
             throws InstantiationException, IllegalAccessException, ClassNotFoundException {
-        CloneRuntimeBootstrap.onBeforeApplicationInstantiate(cl);
-        AppComponentFactory orig = getOrigFactory(cl);
+        try {
+            CloneRuntimeBootstrap.ensureInstalled(cl);
+        } catch (Throwable ignored) {
+        }
         Application app = null;
+        AppComponentFactory orig = getOrigFactory(cl);
         if (orig != null) {
             try {
                 app = orig.instantiateApplication(cl, className);
@@ -95,16 +106,22 @@ public class LjmAppComponentFactory extends AppComponentFactory {
         if (app == null) {
             app = super.instantiateApplication(cl, className);
         }
-        CloneRuntimeBootstrap.onApplicationInstantiated(app);
+        try {
+            CloneRuntimeBootstrap.onApplicationInstantiated(app);
+        } catch (Throwable ignored) {
+        }
         return app;
     }
 
     @Override
     public Activity instantiateActivity(ClassLoader cl, String className, Intent intent)
             throws InstantiationException, IllegalAccessException, ClassNotFoundException {
-        CloneRuntimeBootstrap.onBeforeComponentInstantiate(intent);
-        AppComponentFactory orig = getOrigFactory(cl);
+        try {
+            CloneRuntimeBootstrap.onBeforeActivityInstantiate(cl, className, intent);
+        } catch (Throwable ignored) {
+        }
         Activity activity = null;
+        AppComponentFactory orig = getOrigFactory(cl);
         if (orig != null) {
             try {
                 activity = orig.instantiateActivity(cl, className, intent);
@@ -114,59 +131,69 @@ public class LjmAppComponentFactory extends AppComponentFactory {
         if (activity == null) {
             activity = super.instantiateActivity(cl, className, intent);
         }
-        CloneRuntimeBootstrap.onActivityInstantiated(activity, intent);
+        try {
+            CloneRuntimeBootstrap.onActivityInstantiated(activity, intent);
+        } catch (Throwable ignored) {
+        }
         return activity;
     }
 
     @Override
     public BroadcastReceiver instantiateReceiver(ClassLoader cl, String className, Intent intent)
             throws InstantiationException, IllegalAccessException, ClassNotFoundException {
-        CloneRuntimeBootstrap.onBeforeComponentInstantiate(intent);
+        try {
+            CloneRuntimeBootstrap.ensureInstalled(cl);
+        } catch (Throwable ignored) {
+        }
         AppComponentFactory orig = getOrigFactory(cl);
-        BroadcastReceiver receiver = null;
         if (orig != null) {
             try {
-                receiver = orig.instantiateReceiver(cl, className, intent);
+                return orig.instantiateReceiver(cl, className, intent);
             } catch (Throwable ignored) {
             }
         }
-        if (receiver == null) {
-            receiver = super.instantiateReceiver(cl, className, intent);
-        }
-        CloneRuntimeBootstrap.onReceiverInstantiated(receiver, intent);
-        return receiver;
+        return super.instantiateReceiver(cl, className, intent);
     }
 
     @Override
     public Service instantiateService(ClassLoader cl, String className, Intent intent)
             throws InstantiationException, IllegalAccessException, ClassNotFoundException {
-        CloneRuntimeBootstrap.onBeforeComponentInstantiate(intent);
+        try {
+            CloneRuntimeBootstrap.ensureInstalled(cl);
+        } catch (Throwable ignored) {
+        }
         AppComponentFactory orig = getOrigFactory(cl);
-        Service service = null;
         if (orig != null) {
             try {
-                service = orig.instantiateService(cl, className, intent);
+                return orig.instantiateService(cl, className, intent);
             } catch (Throwable ignored) {
             }
         }
-        if (service == null) {
-            service = super.instantiateService(cl, className, intent);
-        }
-        CloneRuntimeBootstrap.onServiceInstantiated(service, intent);
-        return service;
+        return super.instantiateService(cl, className, intent);
     }
 
     @Override
     public ContentProvider instantiateProvider(ClassLoader cl, String className)
             throws InstantiationException, IllegalAccessException, ClassNotFoundException {
-        CloneRuntimeBootstrap.onProviderInstantiated(className);
+        try {
+            CloneRuntimeBootstrap.onBeforeProviderInstantiate(cl, className);
+        } catch (Throwable ignored) {
+        }
+        ContentProvider provider = null;
         AppComponentFactory orig = getOrigFactory(cl);
         if (orig != null) {
             try {
-                return orig.instantiateProvider(cl, className);
+                provider = orig.instantiateProvider(cl, className);
             } catch (Throwable ignored) {
             }
         }
-        return super.instantiateProvider(cl, className);
+        if (provider == null) {
+            provider = super.instantiateProvider(cl, className);
+        }
+        try {
+            CloneRuntimeBootstrap.onProviderInstantiated(provider);
+        } catch (Throwable ignored) {
+        }
+        return provider;
     }
 }

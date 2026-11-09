@@ -24,7 +24,14 @@ object AxmlManifestPatcher {
         val detectedOrigPkg: String,
         val origAppComponentFactory: String,
         val authorityMap: Map<String, String>,
-        val permissionMap: Map<String, String> = emptyMap()
+        val permissionMap: Map<String, String> = emptyMap(),
+        val launcherActivityName: String = ""
+    )
+
+    private class RawAttribute(
+        val resId: Int,
+        val bytes: ByteArray,
+        val origIndex: Int = -1
     )
 
     private const val LJM_COMPONENT_FACTORY =
@@ -165,6 +172,8 @@ object AxmlManifestPatcher {
         var detectedOrigPkg = expectedOrigPkg
         val definedPermissions = HashSet<String>()
         var currentActivityLabelAttrOffset = -1
+        var currentActivityClassName = ""
+        var detectedLauncherActivity = ""
         val launcherActivityLabelOffsets = HashSet<Int>()
         var androidNsIdx = strings.indexOf(ANDROID_NAMESPACE_URI)
 
@@ -183,6 +192,7 @@ object AxmlManifestPatcher {
 
                 if (tagName == "activity" || tagName == "activity-alias") {
                     currentActivityLabelAttrOffset = -1
+                    currentActivityClassName = ""
                 }
 
                 for (i in 0 until attrCount) {
@@ -205,12 +215,23 @@ object AxmlManifestPatcher {
                     } else if (tagName in PERMISSION_DEF_TAGS && (attrResId == ATTR_NAME || attrName == "name")) {
                         if (strVal.isNotBlank()) definedPermissions.add(strVal)
                     } else if ((tagName == "activity" || tagName == "activity-alias") &&
+                        (attrResId == ATTR_NAME || attrName == "name")
+                    ) {
+                        if (strVal.isNotBlank()) {
+                            currentActivityClassName = expandClassName(strVal, detectedOrigPkg)
+                        }
+                    } else if ((tagName == "activity" || tagName == "activity-alias") &&
                         (attrResId == ATTR_LABEL || attrName == "label")
                     ) {
                         currentActivityLabelAttrOffset = aOff
                     } else if (tagName == "category" && (attrResId == ATTR_NAME || attrName == "name")) {
-                        if (strVal == "android.intent.category.LAUNCHER" && currentActivityLabelAttrOffset != -1) {
-                            launcherActivityLabelOffsets.add(currentActivityLabelAttrOffset)
+                        if (strVal == "android.intent.category.LAUNCHER") {
+                            if (currentActivityLabelAttrOffset != -1) {
+                                launcherActivityLabelOffsets.add(currentActivityLabelAttrOffset)
+                            }
+                            if (detectedLauncherActivity.isEmpty() && currentActivityClassName.isNotEmpty()) {
+                                detectedLauncherActivity = currentActivityClassName
+                            }
                         }
                     }
                 }
@@ -218,19 +239,21 @@ object AxmlManifestPatcher {
                 val tagName = getStringSafe(buf.getInt(offset + 20))
                 if (tagName == "activity" || tagName == "activity-alias") {
                     currentActivityLabelAttrOffset = -1
+                    currentActivityClassName = ""
                 }
             }
             offset += chunkSize
         }
 
-        // 3. 第二遍扫描：原地修改所有相关属性，并检查 <application> 是否已包含 appComponentFactory
+        // 3. 第二遍扫描：原地修改所有相关属性，并检查 <application> 是否已包含关键运行时属性
         var providerCounter = 0
         var origAppComponentFactory = ""
         val authorityMap = LinkedHashMap<String, String>()
         val permissionMap = LinkedHashMap<String, String>()
         var applicationChunkOffset = -1
         var applicationHasComponentFactory = false
-        var applicationFactoryInsertIndex = 0
+        var applicationHasExtractNativeLibs = false
+        var applicationHasUsesCleartextTraffic = false
 
         offset = stringPoolOffset + stringPoolSize
         while (offset + 8 <= totalSize) {
@@ -247,7 +270,6 @@ object AxmlManifestPatcher {
 
                 if (tagName == "application") {
                     applicationChunkOffset = offset
-                    applicationFactoryInsertIndex = attrCount
                 }
 
                 var currentProviderClassName = ""
@@ -296,12 +318,16 @@ object AxmlManifestPatcher {
                     }
 
                     if (tagName == "application") {
-                        if (attrResId == ATTR_APP_COMPONENT_FACTORY || attrName == "appComponentFactory") {
-                            applicationHasComponentFactory = true
-                        } else if (applicationFactoryInsertIndex == attrCount &&
-                            (attrResId == 0 || attrResId > ATTR_APP_COMPONENT_FACTORY)
-                        ) {
-                            applicationFactoryInsertIndex = i
+                        when {
+                            attrResId == ATTR_APP_COMPONENT_FACTORY || attrName == "appComponentFactory" -> {
+                                applicationHasComponentFactory = true
+                            }
+                            attrResId == ATTR_EXTRACT_NATIVE_LIBS || attrName == "extractNativeLibs" -> {
+                                applicationHasExtractNativeLibs = true
+                            }
+                            attrResId == ATTR_USES_CLEARTEXT_TRAFFIC || attrName == "usesCleartextTraffic" -> {
+                                applicationHasUsesCleartextTraffic = true
+                            }
                         }
                     }
 
@@ -480,11 +506,10 @@ object AxmlManifestPatcher {
                             }
                         }
 
-                        // <meta-data> 中移除 Split APK 强校验标志
+                        // <meta-data> 中仅移除 com.android.vending.splits.required 强校验标志，保留 fused.modules
                         tagName == "meta-data" -> {
                             if ((attrResId == ATTR_NAME || attrName == "name") &&
-                                (strVal == "com.android.vending.splits.required" ||
-                                    strVal == "com.android.dynamic.apk.fused.modules")
+                                strVal == "com.android.vending.splits.required"
                             ) {
                                 isVendingSplitsRequiredMeta = true
                             } else if (attrResId == ATTR_VALUE || attrName == "value") {
@@ -503,34 +528,63 @@ object AxmlManifestPatcher {
             offset += chunkSize
         }
 
-        // 4. 如果 <application> 原先没有 android:appComponentFactory 属性，则动态注入该属性
-        val needInjectComponentFactory =
-            (applicationChunkOffset != -1 && !applicationHasComponentFactory && resourceMapOffset != -1)
-        var injectedAttrBytes: ByteArray? = null
+        // 4. 动态补齐 <application> 缺失的 extractNativeLibs、usesCleartextTraffic、appComponentFactory 属性
         var updatedResourceMap = resourceMap
+        fun ensureAttrResIdIndex(attrName: String, attrResId: Int): Int {
+            val existingIdx = updatedResourceMap.indexOf(attrResId)
+            if (existingIdx != -1) return existingIdx
+            val newIdx = getOrAppendStringIndex(attrName)
+            if (newIdx >= updatedResourceMap.size) {
+                val expanded = IntArray(newIdx + 1)
+                System.arraycopy(updatedResourceMap, 0, expanded, 0, updatedResourceMap.size)
+                updatedResourceMap = expanded
+            }
+            updatedResourceMap[newIdx] = attrResId
+            return newIdx
+        }
 
-        if (needInjectComponentFactory) {
+        val attrsToInject = ArrayList<RawAttribute>()
+        if (applicationChunkOffset != -1 && resourceMapOffset != -1) {
             if (androidNsIdx == -1) {
                 androidNsIdx = getOrAppendStringIndex(ANDROID_NAMESPACE_URI)
             }
-            var factoryNameIdx = resourceMap.indexOf(ATTR_APP_COMPONENT_FACTORY)
-            if (factoryNameIdx == -1) {
-                factoryNameIdx = getOrAppendStringIndex("appComponentFactory")
-                val expandedMap = IntArray(factoryNameIdx + 1)
-                System.arraycopy(resourceMap, 0, expandedMap, 0, resourceMap.size)
-                expandedMap[factoryNameIdx] = ATTR_APP_COMPONENT_FACTORY
-                updatedResourceMap = expandedMap
+            if (!applicationHasExtractNativeLibs) {
+                val nameIdx = ensureAttrResIdIndex("extractNativeLibs", ATTR_EXTRACT_NATIVE_LIBS)
+                val b = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                b.putInt(androidNsIdx)
+                b.putInt(nameIdx)
+                b.putInt(-1)
+                b.putShort(8.toShort())
+                b.put(0.toByte())
+                b.put(TYPE_INT_BOOLEAN.toByte())
+                b.putInt(-1)
+                attrsToInject.add(RawAttribute(ATTR_EXTRACT_NATIVE_LIBS, b.array()))
             }
-            val factoryValIdx = getOrAppendStringIndex(LJM_COMPONENT_FACTORY)
-            val attrBuf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
-            attrBuf.putInt(androidNsIdx)
-            attrBuf.putInt(factoryNameIdx)
-            attrBuf.putInt(factoryValIdx)
-            attrBuf.putShort(8.toShort())
-            attrBuf.put(0.toByte())
-            attrBuf.put(TYPE_STRING.toByte())
-            attrBuf.putInt(factoryValIdx)
-            injectedAttrBytes = attrBuf.array()
+            if (!applicationHasUsesCleartextTraffic) {
+                val nameIdx = ensureAttrResIdIndex("usesCleartextTraffic", ATTR_USES_CLEARTEXT_TRAFFIC)
+                val b = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                b.putInt(androidNsIdx)
+                b.putInt(nameIdx)
+                b.putInt(-1)
+                b.putShort(8.toShort())
+                b.put(0.toByte())
+                b.put(TYPE_INT_BOOLEAN.toByte())
+                b.putInt(-1)
+                attrsToInject.add(RawAttribute(ATTR_USES_CLEARTEXT_TRAFFIC, b.array()))
+            }
+            if (!applicationHasComponentFactory) {
+                val nameIdx = ensureAttrResIdIndex("appComponentFactory", ATTR_APP_COMPONENT_FACTORY)
+                val valIdx = getOrAppendStringIndex(LJM_COMPONENT_FACTORY)
+                val b = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                b.putInt(androidNsIdx)
+                b.putInt(nameIdx)
+                b.putInt(valIdx)
+                b.putShort(8.toShort())
+                b.put(0.toByte())
+                b.put(TYPE_STRING.toByte())
+                b.putInt(valIdx)
+                attrsToInject.add(RawAttribute(ATTR_APP_COMPONENT_FACTORY, b.array()))
+            }
         }
 
         // 5. 序列化新的 UTF-16LE StringPool 并组装完整 AXML
@@ -564,31 +618,69 @@ object AxmlManifestPatcher {
                     outStream.write(rmBuf.array())
                 }
 
-                chunkCursor == applicationChunkOffset && needInjectComponentFactory && injectedAttrBytes != null -> {
+                chunkCursor == applicationChunkOffset && attrsToInject.isNotEmpty() -> {
                     val attrStart = (buf.getShort(chunkCursor + 24).toInt() and 0xFFFF)
                     val attrSize = (buf.getShort(chunkCursor + 26).toInt() and 0xFFFF).coerceAtLeast(20)
                     val attrCount = (buf.getShort(chunkCursor + 28).toInt() and 0xFFFF)
-                    val newChunkSize = cSize + 20
-                    val appChunk = ByteArray(newChunkSize)
-                    val splitOffsetInChunk = 16 + attrStart + applicationFactoryInsertIndex * attrSize
+                    val headerAndExtSize = 16 + attrStart
 
-                    System.arraycopy(rawAxml, chunkCursor, appChunk, 0, splitOffsetInChunk)
-                    System.arraycopy(injectedAttrBytes, 0, appChunk, splitOffsetInChunk, 20)
-                    System.arraycopy(
-                        rawAxml,
-                        chunkCursor + splitOffsetInChunk,
-                        appChunk,
-                        splitOffsetInChunk + 20,
-                        cSize - splitOffsetInChunk
-                    )
+                    val allAttrs = ArrayList<RawAttribute>(attrCount + attrsToInject.size)
+                    for (i in 0 until attrCount) {
+                        val aOff = chunkCursor + headerAndExtSize + i * attrSize
+                        val nameIdx = buf.getInt(aOff + 4)
+                        val rId = if (nameIdx in updatedResourceMap.indices) updatedResourceMap[nameIdx] else 0
+                        val rawBytes = ByteArray(attrSize)
+                        System.arraycopy(rawAxml, aOff, rawBytes, 0, attrSize)
+                        allAttrs.add(RawAttribute(rId, rawBytes, i))
+                    }
+                    for (inj in attrsToInject) {
+                        val padded = if (attrSize == 20) {
+                            inj.bytes
+                        } else {
+                            ByteArray(attrSize).also { System.arraycopy(inj.bytes, 0, it, 0, 20) }
+                        }
+                        allAttrs.add(RawAttribute(inj.resId, padded, -1))
+                    }
+
+                    // AXML 规范要求具有 ResourceId 的属性必须按 resId 无符号升序排列，无 resId (0) 排在末尾
+                    allAttrs.sortWith { a, b ->
+                        val keyA = if (a.resId == 0) Long.MAX_VALUE else (a.resId.toLong() and 0xFFFFFFFFL)
+                        val keyB = if (b.resId == 0) Long.MAX_VALUE else (b.resId.toLong() and 0xFFFFFFFFL)
+                        keyA.compareTo(keyB)
+                    }
+
+                    val oldToNewIndex = IntArray(attrCount) { it }
+                    for (newIdx in allAttrs.indices) {
+                        val origIdx = allAttrs[newIdx].origIndex
+                        if (origIdx in 0 until attrCount) {
+                            oldToNewIndex[origIdx] = newIdx
+                        }
+                    }
+
+                    val newAttrCount = allAttrs.size
+                    val tailOffsetInChunk = headerAndExtSize + attrCount * attrSize
+                    val tailSize = (cSize - tailOffsetInChunk).coerceAtLeast(0)
+                    val newChunkSize = headerAndExtSize + newAttrCount * attrSize + tailSize
+                    val appChunk = ByteArray(newChunkSize)
+
+                    System.arraycopy(rawAxml, chunkCursor, appChunk, 0, headerAndExtSize)
+                    var writePos = headerAndExtSize
+                    for (attr in allAttrs) {
+                        System.arraycopy(attr.bytes, 0, appChunk, writePos, attrSize)
+                        writePos += attrSize
+                    }
+                    if (tailSize > 0) {
+                        System.arraycopy(rawAxml, chunkCursor + tailOffsetInChunk, appChunk, writePos, tailSize)
+                    }
 
                     val appBuf = ByteBuffer.wrap(appChunk).order(ByteOrder.LITTLE_ENDIAN)
                     appBuf.putInt(4, newChunkSize)
-                    appBuf.putShort(28, (attrCount + 1).toShort())
+                    appBuf.putShort(28, newAttrCount.toShort())
                     for (specialOff in intArrayOf(30, 32, 34)) {
                         val idx1Based = appBuf.getShort(specialOff).toInt() and 0xFFFF
-                        if (idx1Based > applicationFactoryInsertIndex) {
-                            appBuf.putShort(specialOff, (idx1Based + 1).toShort())
+                        if (idx1Based in 1..attrCount) {
+                            val newIdx1Based = oldToNewIndex[idx1Based - 1] + 1
+                            appBuf.putShort(specialOff, newIdx1Based.toShort())
                         }
                     }
                     outStream.write(appChunk)
@@ -609,6 +701,7 @@ object AxmlManifestPatcher {
             manifestBytes = outBytes,
             detectedOrigPkg = detectedOrigPkg,
             origAppComponentFactory = origAppComponentFactory,
+            launcherActivityName = detectedLauncherActivity,
             authorityMap = authorityMap,
             permissionMap = permissionMap
         )
