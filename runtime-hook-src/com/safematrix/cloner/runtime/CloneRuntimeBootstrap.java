@@ -68,7 +68,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.8)
+ * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.9)
  *
  * 核心设计（「对内原包名 sOrigPkg + 对外分身包名 sClonePkg」双视图零冲突架构）：
  * 1. 应用层视图（Context.getPackageName / ApplicationInfo.packageName / PackageInfo.packageName /
@@ -87,7 +87,7 @@ import java.util.zip.ZipFile;
 public final class CloneRuntimeBootstrap {
 
     private static final String CONFIG_ASSET_PATH = "assets/ljm_clone_config.properties";
-    private static final String HEAL_MARKER_FILE = ".ljm_v117_healed";
+    private static final String HEAL_MARKER_FILE = ".ljm_v118_healed";
     private static final String IDLEFISH_PACKAGE = "com.taobao.idlefish";
     // ActivityManager.INTENT_SENDER_ACTIVITY (hidden SDK constant).
     private static final int INTENT_SENDER_ACTIVITY = 2;
@@ -1082,6 +1082,7 @@ public final class CloneRuntimeBootstrap {
                     new File(dataDir, ".ljm_v114_healed").delete();
                     new File(dataDir, ".ljm_v115_healed").delete();
                     new File(dataDir, ".ljm_v116_healed").delete();
+                    new File(dataDir, ".ljm_v117_healed").delete();
                 } catch (Throwable ignored) {
                 }
                 clearDirectoryChildren(new File(dataDir, "app_SGLib"));
@@ -3407,6 +3408,9 @@ public final class CloneRuntimeBootstrap {
         if (intent == null) return;
         try {
             rewriteIntentToCloneBasic(intent);
+            if (activityLaunch && IDLEFISH_PACKAGE.equals(sOrigPkg)) {
+                IdlefishAlipayAuthRoute.rewrite(intent, sClonePkg);
+            }
             Uri data = intent.getData();
             if (Intent.ACTION_CHOOSER.equals(intent.getAction())) {
                 try {
