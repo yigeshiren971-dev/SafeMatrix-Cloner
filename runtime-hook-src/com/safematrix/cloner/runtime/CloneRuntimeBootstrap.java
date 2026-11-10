@@ -68,7 +68,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.7)
+ * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.8)
  *
  * 核心设计（「对内原包名 sOrigPkg + 对外分身包名 sClonePkg」双视图零冲突架构）：
  * 1. 应用层视图（Context.getPackageName / ApplicationInfo.packageName / PackageInfo.packageName /
@@ -87,7 +87,10 @@ import java.util.zip.ZipFile;
 public final class CloneRuntimeBootstrap {
 
     private static final String CONFIG_ASSET_PATH = "assets/ljm_clone_config.properties";
-    private static final String HEAL_MARKER_FILE = ".ljm_v116_healed";
+    private static final String HEAL_MARKER_FILE = ".ljm_v117_healed";
+    private static final String IDLEFISH_PACKAGE = "com.taobao.idlefish";
+    // ActivityManager.INTENT_SENDER_ACTIVITY (hidden SDK constant).
+    private static final int INTENT_SENDER_ACTIVITY = 2;
 
     private static final AtomicBoolean sHiddenApiBypassed = new AtomicBoolean(false);
     private static final AtomicBoolean sEarlyInited = new AtomicBoolean(false);
@@ -1078,6 +1081,7 @@ public final class CloneRuntimeBootstrap {
                     new File(dataDir, ".ljm_v113_healed").delete();
                     new File(dataDir, ".ljm_v114_healed").delete();
                     new File(dataDir, ".ljm_v115_healed").delete();
+                    new File(dataDir, ".ljm_v116_healed").delete();
                 } catch (Throwable ignored) {
                 }
                 clearDirectoryChildren(new File(dataDir, "app_SGLib"));
@@ -3346,21 +3350,60 @@ public final class CloneRuntimeBootstrap {
                     }
                 }
             }
+            Intent selector = intent.getSelector();
             String action = intent.getAction();
-            if (intent.getPackage() == null && intent.getComponent() == null
+            if (selector == null && intent.getPackage() == null && intent.getComponent() == null
                     && action != null && !isAlreadyClonePrefixed(action)
                     && action.startsWith(sOrigPkg + ".")) {
                 intent.setPackage(sClonePkg);
             }
-            Intent selector = intent.getSelector();
             if (selector != null) {
-                rewriteIntentToCloneBasic(selector);
+                Intent selectorCopy = new Intent(selector);
+                rewriteIntentToCloneBasic(selectorCopy);
+                intent.setSelector(selectorCopy);
             }
         } catch (Throwable ignored) {
         }
     }
 
-    private static void rewriteIntentToCloneInPlace(Intent intent) {
+    /** Scope Idlefish's own links to this instance without redirecting an external login provider. */
+    @SuppressWarnings("deprecation")
+    private static boolean scopeIdlefishActivityLink(Intent intent) {
+        if (!IDLEFISH_PACKAGE.equals(sOrigPkg) || sClonePkg.isEmpty()
+                || intent.getComponent() != null || intent.getPackage() != null) return false;
+        // Android resolves against the selector if present. It cannot coexist with an outer package.
+        Intent selector = intent.getSelector();
+        Intent target = selector != null ? selector : intent;
+        if (target.getComponent() != null || target.getPackage() != null || target.getSelector() != null
+                || !Intent.ACTION_VIEW.equals(target.getAction())) return false;
+        Uri uri = target.getData();
+        if (uri == null) return false;
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        boolean dedicatedRoute = "fleamarket".equals(scheme) || "fleamarkets".equals(scheme)
+                || "fleamarket_alipay".equals(scheme)
+                || ("http".equals(scheme) && "login.taobao.com".equals(host)
+                        && "/ability/proxy".equals(uri.getPath()));
+        if (!dedicatedRoute) {
+            if (!"http".equals(scheme) && !"https".equals(scheme)) return false;
+            if (host == null || (!"goofish.com".equals(host) && !host.endsWith(".goofish.com")
+                    && !"fleamarket.taobao.com".equals(host) && !"market.m.taobao.com".equals(host))) {
+                return false;
+            }
+            // Filter on the full link (including path/categories), and only use a launchable Activity.
+            // Do not reuse the generic scheme/authority cache, which also matches Services.
+            Application app = getCurrentApplication();
+            if (app == null) return false;
+            Intent probe = new Intent(target).setPackage(sClonePkg);
+            List<ResolveInfo> matches = app.getPackageManager().queryIntentActivities(probe,
+                    PackageManager.MATCH_DEFAULT_ONLY);
+            if (matches == null || matches.isEmpty()) return false;
+        }
+        target.setPackage(sClonePkg);
+        return true;
+    }
+
+    private static void rewriteIntentToCloneInPlace(Intent intent, boolean activityLaunch) {
         if (intent == null) return;
         try {
             rewriteIntentToCloneBasic(intent);
@@ -3370,15 +3413,16 @@ public final class CloneRuntimeBootstrap {
                     Parcelable target = intent.getParcelableExtra(Intent.EXTRA_INTENT);
                     if (target instanceof Intent) {
                         Intent clonedTarget = new Intent((Intent) target);
-                        rewriteIntentToCloneInPlace(clonedTarget);
+                        rewriteIntentToCloneInPlace(clonedTarget, activityLaunch);
                         intent.putExtra(Intent.EXTRA_INTENT, clonedTarget);
                     }
                 } catch (Throwable ignored) {
                 }
             }
+            if (activityLaunch && scopeIdlefishActivityLink(intent)) return;
             // 对于未指定 package 和 component 的内部隐式路由 Intent（如闲鱼/淘宝 Nav "fleamarket://..." 或应用自定义 Action），
             // 若当前分身自身能响应该 Intent，则将其锁定在当前分身包名 sClonePkg 内，杜绝弹出系统选择框或跳回宿主原包！
-            if (intent.getPackage() == null && intent.getComponent() == null) {
+            if (intent.getPackage() == null && intent.getComponent() == null && intent.getSelector() == null) {
                 String action = intent.getAction();
                 String scheme = (data != null) ? data.getScheme() : null;
                 if (scheme != null && !isExternalSystemScheme(scheme)) {
@@ -3744,13 +3788,16 @@ public final class CloneRuntimeBootstrap {
                             }
                         } else if (arg instanceof Intent) {
                             Intent rawIntent = (Intent) arg;
-                            if (rawIntent.getPackage() == null && rawIntent.getComponent() == null) {
-                                origImplicitIntent = new Intent(rawIntent);
-                                intentArgIndex = i;
-                            }
                             Intent clonedIntent = new Intent(rawIntent);
                             rewriteIntentToCloneBasic(clonedIntent);
                             args[i] = clonedIntent;
+                            boolean scoped = ("resolveIntent".equals(name) || "queryIntentActivities".equals(name))
+                                    && scopeIdlefishActivityLink(clonedIntent);
+                            if (!scoped && rawIntent.getPackage() == null && rawIntent.getComponent() == null
+                                    && rawIntent.getSelector() == null) {
+                                origImplicitIntent = new Intent(rawIntent);
+                                intentArgIndex = i;
+                            }
                         } else if (arg instanceof Intent[]) {
                             Intent[] rawArr = (Intent[]) arg;
                             Intent[] clonedArr = new Intent[rawArr.length];
@@ -3953,6 +4000,9 @@ public final class CloneRuntimeBootstrap {
         @SuppressWarnings("rawtypes")
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
             String name = method.getName();
+            boolean activityLaunch = name.startsWith("startActivity") || name.startsWith("startActivities")
+                    || (name.startsWith("getIntentSender") && args != null && args.length > 0
+                            && Integer.valueOf(INTENT_SENDER_ACTIVITY).equals(args[0]));
             List<ProviderInfo> publishedProvidersToRestore = null;
 
             try {
@@ -3995,7 +4045,7 @@ public final class CloneRuntimeBootstrap {
                             }
                         } else if (arg instanceof Intent) {
                             Intent cloned = new Intent((Intent) arg);
-                            rewriteIntentToCloneInPlace(cloned);
+                            rewriteIntentToCloneInPlace(cloned, activityLaunch);
                             args[i] = cloned;
                         } else if (arg instanceof Intent[]) {
                             Intent[] rawArr = (Intent[]) arg;
@@ -4003,7 +4053,7 @@ public final class CloneRuntimeBootstrap {
                             for (int k = 0; k < rawArr.length; k++) {
                                 if (rawArr[k] != null) {
                                     clonedArr[k] = new Intent(rawArr[k]);
-                                    rewriteIntentToCloneInPlace(clonedArr[k]);
+                                    rewriteIntentToCloneInPlace(clonedArr[k], activityLaunch);
                                 }
                             }
                             args[i] = clonedArr;
@@ -4256,7 +4306,7 @@ public final class CloneRuntimeBootstrap {
                             }
                         } else if (arg instanceof Intent) {
                             Intent cloned = new Intent((Intent) arg);
-                            rewriteIntentToCloneInPlace(cloned);
+                            rewriteIntentToCloneInPlace(cloned, false);
                             args[i] = cloned;
                         } else if (arg instanceof Uri) {
                             args[i] = rewriteUriAuthorityToClone((Uri) arg);

@@ -83,7 +83,7 @@ enum PresetAppCatalog {
         AppTemplate(
             id: "com.tencent.xin",
             name: "微信",
-            subtitle: "社交通讯 · 独立分身空间",
+            subtitle: "微信严禁使用第三方分身，可能封号",
             category: .social,
             workspaceURL: "https://wx.qq.com/",
             nativeScheme: "weixin",

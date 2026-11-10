@@ -253,7 +253,7 @@ struct MainMatrixView: View {
                 .font(.system(size: 17, weight: .bold))
                 .foregroundColor(.white)
 
-            Text("支持闲鱼、微信、QQ、支付宝、淘宝、抖音、小红书等任意应用不限个数多开，每个分身拥有独立沙盒容器与独立包名，多账号同时在线不串号。")
+            Text("可创建独立应用空间，具体登录方式以应用平台规则为准。微信严禁使用第三方分身登录，违规可能导致封号。")
                 .font(.system(size: 13))
                 .foregroundColor(Color(hex: "#7F8FA6"))
                 .multilineTextAlignment(.center)
@@ -352,6 +352,12 @@ struct MainMatrixView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(Color(hex: "#00E676"))
                         .lineLimit(1)
+                }
+
+                if clone.sourceBundleId == "com.tencent.xin" {
+                    Text("微信严禁使用第三方分身，可能封号")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Color(hex: "#FCA5A5"))
                 }
 
                 Text("独立包名: \(clone.clonedBundleId)")
@@ -723,7 +729,7 @@ struct CreateCloneSheetView: View {
 
                 Text(template.subtitle)
                     .font(.system(size: 12))
-                    .foregroundColor(Color(hex: "#8E9BAE"))
+                    .foregroundColor(Color(hex: template.sourceBundleId == "com.tencent.xin" ? "#FCA5A5" : "#8E9BAE"))
 
                 Text(template.sourceBundleId)
                     .font(.system(size: 10))

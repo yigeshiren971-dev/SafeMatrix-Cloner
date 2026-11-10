@@ -37,7 +37,7 @@ import java.util.zip.ZipOutputStream
  */
 object ApkCloneEngine {
 
-    private const val ENGINE_PATCH_VERSION = 116
+    private const val ENGINE_PATCH_VERSION = 117
     private const val RUNTIME_HOOK_ASSET_NAME = "ljm_runtime_hook.dex"
     private const val CLONE_CONFIG_ENTRY_NAME = "assets/ljm_clone_config.properties"
 

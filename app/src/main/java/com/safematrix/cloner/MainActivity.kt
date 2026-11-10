@@ -655,11 +655,7 @@ fun CloneWorkspaceScreen(
                         )
                     }
                     Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "支持同一应用无限多开 · 各分身账号与数据互不干扰",
-                        color = Color(0xFFCBD5E1),
-                        fontSize = 12.sp
-                    )
+                    WeChatCloneWarning(compact = true)
                 }
                 FilledTonalButton(
                     onClick = onAddClick,
@@ -698,7 +694,7 @@ fun CloneWorkspaceScreen(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "支持闲鱼、支付宝、微信、QQ及本机任意App无限多开，每个分身拥有独立存储空间，多账号同时在线互不串号。",
+                        text = "每个分身拥有独立存储空间。登录时请遵守所选应用的账号规则。",
                         fontSize = 13.sp,
                         color = Color(0xFF94A3B8),
                         lineHeight = 20.sp
@@ -890,7 +886,7 @@ fun CloneGridCard(
                         Text(
                             text = when {
                                 isCloneInstalled -> "独立账号就绪"
-                                isLegacyInstalled -> "待升级修复卡死"
+                                isLegacyInstalled -> "待升级"
                                 else -> "待安装激活"
                             },
                             fontSize = 10.sp,
@@ -909,6 +905,11 @@ fun CloneGridCard(
                     color = if (isCloneInstalled) Color(0xFF10B981) else Color(0xFF38BDF8),
                     fontWeight = FontWeight.SemiBold
                 )
+            }
+
+            if (clone.packageName == WECHAT_PACKAGE) {
+                Spacer(modifier = Modifier.height(8.dp))
+                WeChatCloneWarning(compact = true)
             }
         }
     }
@@ -944,7 +945,7 @@ fun AppSelectorScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(vertical = 8.dp),
-            placeholder = { Text("搜索本机应用（如：闲鱼、支付宝、微信、QQ...）", fontSize = 13.sp) },
+            placeholder = { Text("搜索本机应用（如：闲鱼、支付宝、QQ）", fontSize = 13.sp) },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
             trailingIcon = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1094,7 +1095,7 @@ fun AppSelectorScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    if (app.isHighFrequencyTarget) {
+                                    if (app.packageName != WECHAT_PACKAGE && app.isHighFrequencyTarget) {
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Surface(
                                             color = Color(0xFF10B981).copy(alpha = 0.16f),
@@ -1117,7 +1118,9 @@ fun AppSelectorScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (count > 0) {
+                                if (app.packageName == WECHAT_PACKAGE) {
+                                    WeChatCloneWarning(compact = true)
+                                } else if (count > 0) {
                                     Text(
                                         text = "已创建 $count 个分身 · 可继续无限新建",
                                         fontSize = 11.sp,
@@ -1143,6 +1146,19 @@ fun AppSelectorScreen(
             }
         }
     }
+}
+
+private const val WECHAT_PACKAGE = "com.tencent.mm"
+
+@Composable
+private fun WeChatCloneWarning(compact: Boolean = false) {
+    Text(
+        text = if (compact) "微信严禁使用第三方分身，可能封号"
+            else "微信严禁使用第三方分身登录，违规可能导致封号。请使用官方微信。",
+        color = MaterialTheme.colorScheme.error,
+        fontSize = if (compact) 11.sp else 13.sp,
+        fontWeight = FontWeight.SemiBold
+    )
 }
 
 @Composable
@@ -1174,16 +1190,19 @@ fun CreateCloneDialog(
                         fontWeight = FontWeight.Bold,
                         color = Color.White
                     )
-                    Text(
-                        text = "当前已有 $existingCount 个分身，支持无限多开",
-                        fontSize = 11.sp,
-                        color = Color(0xFF94A3B8)
-                    )
+                    if (app.packageName != WECHAT_PACKAGE) {
+                        Text(
+                            text = "当前已有 $existingCount 个分身，支持无限多开",
+                            fontSize = 11.sp,
+                            color = Color(0xFF94A3B8)
+                        )
+                    }
                 }
             }
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (app.packageName == WECHAT_PACKAGE) WeChatCloneWarning()
                 OutlinedTextField(
                     value = customTag,
                     onValueChange = { customTag = it },
@@ -1279,6 +1298,7 @@ fun CloneManageDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (clone.packageName == WECHAT_PACKAGE) WeChatCloneWarning()
                 ProfileRow("所属应用", clone.appName)
                 ProfileRow("分身序号", "第 #${clone.instanceIndex} 号独立分身")
                 ProfileRow(
