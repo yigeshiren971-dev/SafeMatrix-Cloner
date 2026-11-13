@@ -66,11 +66,11 @@ echo "=== [4/5] 开始编译打包 APK (assembleDebug) ==="
 "$GRADLE_BIN" assembleDebug --no-daemon --stacktrace
 
 APK_SOURCE="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
-APK_TARGET="$PROJECT_DIR/灵境矩阵_v1.9.10.apk"
+APK_TARGET="$PROJECT_DIR/灵境矩阵_v1.9.11.apk"
 
 if [ -f "$APK_SOURCE" ]; then
     cp -f "$APK_SOURCE" "$APK_TARGET"
-    rm -f "$PROJECT_DIR/灵境多开_安全矩阵_v1.0.0.apk" "$PROJECT_DIR/灵境矩阵_v1.1.0.apk" "$PROJECT_DIR/灵境矩阵_v1.2.0.apk" "$PROJECT_DIR/灵境矩阵_v1.3.0.apk" "$PROJECT_DIR/灵境矩阵_v1.4.0.apk" "$PROJECT_DIR/灵境矩阵_v1.5.0.apk" "$PROJECT_DIR/灵境矩阵_v1.6.0.apk" "$PROJECT_DIR/灵境矩阵_v1.7.0.apk" "$PROJECT_DIR/灵境矩阵_v1.8.0.apk" "$PROJECT_DIR/灵境矩阵_v1.9.0.apk" "$PROJECT_DIR/灵境矩阵_v1.9.1.apk" "$PROJECT_DIR/灵境矩阵_v1.9.2.apk" "$PROJECT_DIR/灵境矩阵_v1.9.3.apk" "$PROJECT_DIR/灵境矩阵_v1.9.4.apk" "$PROJECT_DIR/灵境矩阵_v1.9.5.apk" "$PROJECT_DIR/灵境矩阵_v1.9.6.apk" "$PROJECT_DIR/灵境矩阵_v1.9.7.apk" "$PROJECT_DIR/灵境矩阵_v1.9.8.apk" "$PROJECT_DIR/灵境矩阵_v1.9.9.apk"
+    rm -f "$PROJECT_DIR/灵境多开_安全矩阵_v1.0.0.apk" "$PROJECT_DIR/灵境矩阵_v1.1.0.apk" "$PROJECT_DIR/灵境矩阵_v1.2.0.apk" "$PROJECT_DIR/灵境矩阵_v1.3.0.apk" "$PROJECT_DIR/灵境矩阵_v1.4.0.apk" "$PROJECT_DIR/灵境矩阵_v1.5.0.apk" "$PROJECT_DIR/灵境矩阵_v1.6.0.apk" "$PROJECT_DIR/灵境矩阵_v1.7.0.apk" "$PROJECT_DIR/灵境矩阵_v1.8.0.apk" "$PROJECT_DIR/灵境矩阵_v1.9.0.apk" "$PROJECT_DIR/灵境矩阵_v1.9.1.apk" "$PROJECT_DIR/灵境矩阵_v1.9.2.apk" "$PROJECT_DIR/灵境矩阵_v1.9.3.apk" "$PROJECT_DIR/灵境矩阵_v1.9.4.apk" "$PROJECT_DIR/灵境矩阵_v1.9.5.apk" "$PROJECT_DIR/灵境矩阵_v1.9.6.apk" "$PROJECT_DIR/灵境矩阵_v1.9.7.apk" "$PROJECT_DIR/灵境矩阵_v1.9.8.apk" "$PROJECT_DIR/灵境矩阵_v1.9.9.apk" "$PROJECT_DIR/灵境矩阵_v1.9.10.apk"
     echo "=== [5/5] APK 打包成功！ ==="
     ls -lh "$APK_TARGET"
 else

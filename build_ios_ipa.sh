@@ -5,7 +5,7 @@ PROJECT_DIR="/Users/wang/Google开发An"
 IOS_DIR="$PROJECT_DIR/ios/LingJingMatrix"
 BUILD_DIR="/tmp/ljm_ios_ipa_build"
 APP_BUNDLE="$BUILD_DIR/Payload/LingJingMatrix.app"
-IPA_OUTPUT="$PROJECT_DIR/灵境矩阵_iOS_v1.9.10.ipa"
+IPA_OUTPUT="$PROJECT_DIR/灵境矩阵_iOS_v1.9.11.ipa"
 
 echo "=== [1/5] 准备 iOS 构建工作目录 ==="
 rm -rf "$BUILD_DIR"
@@ -88,9 +88,9 @@ cat > "$APP_BUNDLE/Info.plist" << 'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.9.10</string>
+	<string>1.9.11</string>
 	<key>CFBundleVersion</key>
-	<string>119</string>
+	<string>120</string>
 	<key>DTPlatformName</key>
 	<string>iphoneos</string>
 	<key>LSRequiresIPhoneOS</key>
@@ -166,7 +166,7 @@ ICON_SRC="$IOS_DIR/Assets.xcassets/AppIcon.appiconset/icon_1024.png"
 /usr/bin/codesign --force --deep --sign - "$APP_BUNDLE"
 
 echo "=== [5/5] 打包生成 iOS IPA 安装包 ==="
-rm -f "$IPA_OUTPUT" "$PROJECT_DIR/灵境矩阵_iOS_v1.4.0.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.5.0.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.6.0.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.7.0.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.8.0.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.0.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.1.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.2.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.3.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.4.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.5.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.6.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.7.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.8.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.9.ipa"
+rm -f "$IPA_OUTPUT" "$PROJECT_DIR/灵境矩阵_iOS_v1.4.0.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.5.0.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.6.0.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.7.0.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.8.0.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.0.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.1.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.2.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.3.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.4.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.5.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.6.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.7.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.8.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.9.ipa" "$PROJECT_DIR/灵境矩阵_iOS_v1.9.10.ipa"
 cd "$BUILD_DIR"
 /usr/bin/zip -qry -9 "$IPA_OUTPUT" Payload
 ls -lh "$IPA_OUTPUT"

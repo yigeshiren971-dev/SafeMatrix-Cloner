@@ -68,7 +68,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.10)
+ * 灵境矩阵 · 独立分身运行时全链路伪装与自愈引擎 (v1.9.11)
  *
  * 核心设计（「对内原包名 sOrigPkg + 对外分身包名 sClonePkg」双视图零冲突架构）：
  * 1. 应用层视图（Context.getPackageName / ApplicationInfo.packageName / PackageInfo.packageName /
@@ -87,7 +87,7 @@ import java.util.zip.ZipFile;
 public final class CloneRuntimeBootstrap {
 
     private static final String CONFIG_ASSET_PATH = "assets/ljm_clone_config.properties";
-    private static final String HEAL_MARKER_FILE = ".ljm_v119_healed";
+    private static final String HEAL_MARKER_FILE = ".ljm_v120_healed";
     private static final String IDLEFISH_PACKAGE = "com.taobao.idlefish";
     // ActivityManager.INTENT_SENDER_ACTIVITY (hidden SDK constant).
     private static final int INTENT_SENDER_ACTIVITY = 2;
@@ -106,9 +106,6 @@ public final class CloneRuntimeBootstrap {
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Context, Boolean>()));
     private static final ConcurrentHashMap<String, Field> sFieldCache = new ConcurrentHashMap<>(256);
     private static final ConcurrentHashMap<String, Boolean> sImplicitIntentCache = new ConcurrentHashMap<>(64);
-    private static final ConcurrentHashMap<String, IBinder> sHookedServiceBinders = new ConcurrentHashMap<>(16);
-    private static final Set<ClassLoader> sSecurityHookedClassLoaders =
-            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<ClassLoader, Boolean>()));
     private static volatile Object sCachedActivityThread = null;
     private static volatile Object sCachedLoadedApk = null;
     private static volatile Field sCachedLoadedApkPkgField = null;
@@ -135,7 +132,6 @@ public final class CloneRuntimeBootstrap {
     private static volatile Object sOrigSigningInfo = null;
     private static volatile Object sRawPackageManager = null;
     private static volatile Object sHookedPackageManager = null;
-    private static volatile Object sPmStubProxyWithHookedBinder = null;
 
     private static final Map<String, String> sOrigToCloneAuthority = new HashMap<>();
     private static final Map<String, String> sCloneToOrigAuthority = new HashMap<>();
@@ -355,7 +351,6 @@ public final class CloneRuntimeBootstrap {
             healDataDirectoriesAndLegacyState();
             if (aInfo != null) {
                 patchApplicationInfo(aInfo);
-                patchApplicationInfoApkMetadata(aInfo);
             }
             Object activityThread = getActivityThread();
             if (activityThread != null) {
@@ -364,7 +359,6 @@ public final class CloneRuntimeBootstrap {
                 installActivityThreadHandlerObserver(activityThread);
                 fixAllKnownContextsAttribution(activityThread);
             }
-            installAppSpecificSecurityHooks(cl);
         } catch (Throwable ignored) {
         }
     }
@@ -452,7 +446,6 @@ public final class CloneRuntimeBootstrap {
                 installActivityThreadHandlerObserver(activityThread);
                 fixAllKnownContextsAttribution(activityThread);
             }
-            installAppSpecificSecurityHooks(cl);
         } catch (Throwable ignored) {
         }
     }
@@ -486,7 +479,6 @@ public final class CloneRuntimeBootstrap {
         if (app == null) return;
         try {
             sKnownContexts.add(app);
-            installAppSpecificSecurityHooks(app.getClassLoader());
             registerActivityLifecycleIfNeeded(app);
             Context base = null;
             try {
@@ -510,7 +502,6 @@ public final class CloneRuntimeBootstrap {
                         @Override
                         public void run() {
                             try {
-                                installAppSpecificSecurityHooks(app.getClassLoader());
                                 registerActivityLifecycleIfNeeded(app);
                                 fixContextAttribution(app);
                                 ensureContextPackageManagerHooked(app);
@@ -1096,16 +1087,7 @@ public final class CloneRuntimeBootstrap {
                     new File(dataDir, ".ljm_v118_healed").delete();
                 } catch (Throwable ignored) {
                 }
-                clearDirectoryChildren(new File(dataDir, "app_SGLib"));
-                clearDirectoryChildren(new File(dataDir, "cache"));
-                clearDirectoryChildren(new File(dataDir, "code_cache"));
-                cleanStaleSecurityGuardFiles(new File(dataDir, "files"));
-                cleanStaleSecurityGuardFiles(new File(dataDir, "shared_prefs"));
-                if ("com.xingin.xhs".equals(sOrigPkg)) {
-                    clearDirectoryChildren(new File(dataDir, "files"));
-                    clearDirectoryChildren(new File(dataDir, "shared_prefs"));
-                    clearDirectoryChildren(new File(dataDir, "databases"));
-                }
+                // 引擎升级保留应用数据与 SDK 状态，禁止把登录失败当作清空数据的依据。
                 try {
                     marker.createNewFile();
                 } catch (Throwable ignored) {
@@ -1158,10 +1140,7 @@ public final class CloneRuntimeBootstrap {
                     || lower.contains("accs")
                     || lower.contains("anet")
                     || lower.contains("xflush")
-                    || lower.contains("rnick")
-                    || lower.contains("tiny")
-                    || lower.contains("shield")
-                    || lower.contains("xyasf")) {
+                    || lower.contains("rnick")) {
                 deleteRecursively(f);
             }
         }
@@ -1250,7 +1229,6 @@ public final class CloneRuntimeBootstrap {
                         ApplicationInfo appInfo = (ApplicationInfo) appInfoField.get(boundApp);
                         if (appInfo != null) {
                             patchApplicationInfo(appInfo);
-                            patchApplicationInfoApkMetadata(appInfo);
                         }
                     }
 
@@ -1325,9 +1303,8 @@ public final class CloneRuntimeBootstrap {
                 if (ai != null) {
                     patchApplicationInfo(ai);
                     if (ai.uid == Process.myUid() && isSelfOrOrigPackage(ai.packageName)
-                            && !sReadableOrigApkPath.isEmpty() && !sReadableOrigApkPath.equals(ai.sourceDir)) {
-                        // 类加载器和 mResDir 已指向分身；让 APK 文件校验同时从元数据和 getPackageCodePath() 读取原包。
-                        patchApplicationInfoApkMetadata(ai);
+                            && !sReadableOrigApkPath.isEmpty()) {
+                        // 类加载器与资源仍使用分身。独立同步路径，不能因 ApplicationInfo 已更新而跳过 mAppDir。
                         ApplicationInfo view = new ApplicationInfo(ai);
                         patchApplicationInfoApkMetadata(view);
                         appInfoField.set(loadedApk, view);
@@ -2584,97 +2561,24 @@ public final class CloneRuntimeBootstrap {
             if (cacheField == null) return false;
             Map<String, IBinder> cache = (Map<String, IBinder>) cacheField.get(null);
             if (cache == null) return false;
-            IBinder cached = sHookedServiceBinders.get(serviceName);
+            IBinder cached = cache.get(serviceName);
             if (cached != null && Proxy.isProxyClass(cached.getClass())
-                    && Proxy.getInvocationHandler(cached) instanceof ServiceBinderHandler) {
-                if (!(cache instanceof SanitizedServiceCacheMap)) {
-                    cacheField.set(null, new SanitizedServiceCacheMap(cache));
-                }
-                return true;
-            }
+                    && Proxy.getInvocationHandler(cached) instanceof ServiceBinderHandler) return true;
 
             Method getService = managerClass.getDeclaredMethod("getService", String.class);
             getService.setAccessible(true);
             IBinder binder = (IBinder) getService.invoke(null, serviceName);
             if (binder == null) return false;
-            if (Proxy.isProxyClass(binder.getClass())
-                    && Proxy.getInvocationHandler(binder) instanceof ServiceBinderHandler) {
-                binder = ((ServiceBinderHandler) Proxy.getInvocationHandler(binder)).binder;
-            }
             IBinder binderProxy = wrapServiceBinder(binder, descriptor, managerClass.getClassLoader());
             if (binderProxy == binder) return false;
-            sHookedServiceBinders.put(serviceName, binderProxy);
-            // 保持 ServiceManager.sCache 的底层键值对中仅存放真实 BinderProxy，防止安全 SDK 遍历 sCache.entrySet() 检出 $Proxy。
-            SanitizedServiceCacheMap updatedCache = new SanitizedServiceCacheMap(cache);
-            updatedCache.putRaw(serviceName, binder);
+            // ServiceManager 无锁读缓存；替换快照，避免并发读到正在修改的 ArrayMap。
+            Map<String, IBinder> updatedCache = new HashMap<>(cache);
+            updatedCache.put(serviceName, binderProxy);
             cacheField.set(null, updatedCache);
             return true;
         } catch (Throwable ignored) {
             return false;
         }
-    }
-
-    /**
-     * 保持底层 HashMap 仅存储原生 BinderProxy（任何 entrySet / values / 反射遍历均 100% 为 android.os.BinderProxy），
-     * 仅在系统框架类通过 ServiceManager.getService 获取目标服务时按需返回包装后的 IBinder。
-     */
-    private static final class SanitizedServiceCacheMap extends HashMap<String, IBinder> {
-        SanitizedServiceCacheMap(Map<String, IBinder> source) {
-            super();
-            if (source != null) {
-                for (Map.Entry<String, IBinder> entry : source.entrySet()) {
-                    IBinder val = entry.getValue();
-                    if (val != null && Proxy.isProxyClass(val.getClass())
-                            && Proxy.getInvocationHandler(val) instanceof ServiceBinderHandler) {
-                        val = ((ServiceBinderHandler) Proxy.getInvocationHandler(val)).binder;
-                    }
-                    if (val != null && !Proxy.isProxyClass(val.getClass())) {
-                        super.put(entry.getKey(), val);
-                    }
-                }
-            }
-        }
-
-        void putRaw(String key, IBinder rawBinder) {
-            if (rawBinder != null && !Proxy.isProxyClass(rawBinder.getClass())) {
-                super.put(key, rawBinder);
-            }
-        }
-
-        @Override
-        public IBinder get(Object key) {
-            if (key instanceof String) {
-                IBinder hooked = sHookedServiceBinders.get(key);
-                if (hooked != null && isFrameworkServiceLookup()) {
-                    return hooked;
-                }
-            }
-            return super.get(key);
-        }
-    }
-
-    private static boolean isFrameworkServiceLookup() {
-        try {
-            StackTraceElement[] stack = new Throwable().getStackTrace();
-            int smIndex = -1;
-            int limit = Math.min(stack.length, 10);
-            for (int i = 1; i < limit; i++) {
-                String cls = stack[i].getClassName();
-                if ("android.os.ServiceManager".equals(cls)) {
-                    smIndex = i;
-                } else if (smIndex >= 0) {
-                    if (cls == null || cls.startsWith("java.lang.reflect.")
-                            || cls.startsWith("java.lang.invoke.")) {
-                        return false;
-                    }
-                    return cls.startsWith("android.")
-                            || cls.startsWith("com.android.")
-                            || cls.startsWith("androidx.");
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return false;
     }
 
     private static IBinder wrapServiceBinder(IBinder binder, String descriptor, ClassLoader loader)
@@ -3654,12 +3558,7 @@ public final class CloneRuntimeBootstrap {
                         appInfo.nonLocalizedLabel = stripped;
                     }
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    if ("com.safematrix.cloner.runtime.LjmAppComponentFactory".equals(appInfo.appComponentFactory)) {
-                        appInfo.appComponentFactory = (sOrigAppComponentFactory != null && !sOrigAppComponentFactory.isEmpty())
-                                ? sOrigAppComponentFactory : null;
-                    }
-                }
+
             }
         } catch (Throwable ignored) {
         }
@@ -3728,298 +3627,6 @@ public final class CloneRuntimeBootstrap {
             return sOrigPkg + perm.substring(sClonePkg.length());
         }
         return perm;
-    }
-
-    /**
-     * 构造真正的 android.content.pm.IPackageManager$Stub$Proxy 实例，其内部 mRemote 为自定义 Binder：
-     * 1. 通过 JNI IsInstanceOf(..., IPackageManager$Stub$Proxy) 100% 校验为真；
-     * 2. 当 native SDK 通过 JNI CallObjectMethod 调用其 getPackagesForUid(getuid()) 时，在 Binder.onTransact 层
-     *    直接返回 new String[]{ sOrigPkg }，彻底解决底层反篡改模块绕过 Java 动态代理直连校验的问题。
-     */
-    private static Object getOrCreatePmStubProxyWithHookedBinder() {
-        Object existing = sPmStubProxyWithHookedBinder;
-        if (existing != null) return existing;
-        synchronized (CloneRuntimeBootstrap.class) {
-            if (sPmStubProxyWithHookedBinder != null) {
-                return sPmStubProxyWithHookedBinder;
-            }
-            try {
-                Object rawPm = sRawPackageManager;
-                if (rawPm == null || Proxy.isProxyClass(rawPm.getClass()) || !(rawPm instanceof IInterface)) {
-                    return null;
-                }
-                final IBinder rawPmBinder = ((IInterface) rawPm).asBinder();
-                if (rawPmBinder == null) return null;
-
-                Constructor<?> proxyCtor = rawPm.getClass().getDeclaredConstructor(IBinder.class);
-                proxyCtor.setAccessible(true);
-
-                final int[] capturedCode = new int[]{-1};
-                IBinder probeBinder = new Binder() {
-                    @Override
-                    protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
-                        capturedCode[0] = code;
-                        if (reply != null) {
-                            reply.writeNoException();
-                            reply.writeStringArray(new String[]{sOrigPkg});
-                        }
-                        return true;
-                    }
-                };
-                Object probeProxy = proxyCtor.newInstance(probeBinder);
-                Method getPkgsMethod = probeProxy.getClass().getMethod("getPackagesForUid", int.class);
-                getPkgsMethod.invoke(probeProxy, Process.myUid());
-                final int getPackagesForUidCode = capturedCode[0];
-
-                IBinder hookedPmBinder = new Binder() {
-                    @Override
-                    public IInterface queryLocalInterface(String descriptor) {
-                        return null;
-                    }
-
-                    @Override
-                    public String getInterfaceDescriptor() {
-                        try {
-                            return rawPmBinder.getInterfaceDescriptor();
-                        } catch (Throwable ignored) {
-                            return "android.content.pm.IPackageManager";
-                        }
-                    }
-
-                    @Override
-                    protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
-                            throws android.os.RemoteException {
-                        if (code == getPackagesForUidCode && getPackagesForUidCode > 0) {
-                            if (reply != null) {
-                                reply.writeNoException();
-                                reply.writeStringArray(new String[]{sOrigPkg});
-                            }
-                            return true;
-                        }
-                        return rawPmBinder.transact(code, data, reply, flags);
-                    }
-                };
-
-                Object stubProxy = proxyCtor.newInstance(hookedPmBinder);
-                sPmStubProxyWithHookedBinder = stubProxy;
-                return stubProxy;
-            } catch (Throwable ignored) {
-                return sRawPackageManager;
-            }
-        }
-    }
-
-    @SuppressWarnings("deprecation")
-    private static PackageInfo createSanitizedSelfPackageInfo(int flags) {
-        try {
-            PackageInfo rawPi = null;
-            Application app = getCurrentApplication();
-            if (app != null && app.getPackageManager() != null) {
-                try {
-                    rawPi = app.getPackageManager().getPackageInfo(sOrigPkg, flags);
-                } catch (Throwable ignored) {
-                }
-            }
-            if (rawPi == null && sRawPackageManager != null) {
-                int userId = Process.myUid() / 100000;
-                for (Method m : sRawPackageManager.getClass().getMethods()) {
-                    if ("getPackageInfo".equals(m.getName()) && m.getParameterTypes().length == 3) {
-                        Class<?> flagType = m.getParameterTypes()[1];
-                        Object flagArg = (flagType == long.class) ? Long.valueOf(flags) : Integer.valueOf(flags);
-                        Object res = m.invoke(sRawPackageManager, sClonePkg, flagArg, userId);
-                        if (res instanceof PackageInfo) {
-                            rawPi = (PackageInfo) res;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (rawPi == null) return null;
-
-            Parcel p = Parcel.obtain();
-            PackageInfo copy;
-            try {
-                rawPi.writeToParcel(p, 0);
-                p.setDataPosition(0);
-                copy = PackageInfo.CREATOR.createFromParcel(p);
-            } finally {
-                p.recycle();
-            }
-            patchPackageInfo(copy, true);
-            copy.packageName = sOrigPkg;
-            if (copy.applicationInfo == null) {
-                copy.applicationInfo = new ApplicationInfo();
-            } else {
-                copy.applicationInfo = new ApplicationInfo(copy.applicationInfo);
-            }
-            patchApplicationInfo(copy.applicationInfo);
-            patchApplicationInfoApkMetadata(copy.applicationInfo);
-            copy.applicationInfo.dataDir = "/data/user/0/" + sOrigPkg;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                copy.applicationInfo.deviceProtectedDataDir = "/data/user_de/0/" + sOrigPkg;
-            }
-            return copy;
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    /**
-     * 针对特定安全 SDK（如小红书 libtiny.so / libxyasf.so）的深度环境净化：
-     * 通过宿主内置的 ChangeQuickRedirect 接口与字段同步，确保 native 层比对的 IPackageManager$Stub$Proxy 类型、
-     * getPackagesForUid(getuid())、PackageInfo.applicationInfo.dataDir 与原版 APK 路径 100% 一致。
-     */
-    private static void installAppSpecificSecurityHooks(ClassLoader cl) {
-        if (cl == null || !"com.xingin.xhs".equals(sOrigPkg)) return;
-        try {
-            // 每次调用均尝试刷新 kmc.a 与 a.a.a.a.a.n.b 的静态状态
-            try {
-                Class<?> kmcClass = Class.forName("kmc.a", false, cl);
-                Field aField = findField(kmcClass, "a");
-                if (aField != null && aField.getType() == int.class) {
-                    aField.setInt(null, 0);
-                }
-            } catch (Throwable ignored) {
-            }
-            try {
-                Class<?> procUtilClass = Class.forName("a.a.a.a.a.n.b", false, cl);
-                Field cField = findField(procUtilClass, "c");
-                if (cField != null && cField.getType() == String.class) {
-                    cField.set(null, sOrigPkg);
-                }
-                Field bField = findField(procUtilClass, "b");
-                if (bField != null && bField.getType() == boolean.class) {
-                    bField.setBoolean(null, true);
-                }
-            } catch (Throwable ignored) {
-            }
-
-            if (!sSecurityHookedClassLoaders.add(cl)) {
-                return;
-            }
-
-            final Class<?> cqrClass = Class.forName("com.xingin.robust.ChangeQuickRedirect", false, cl);
-
-            // 1. 挂载 com.xingin.tiny.internal.t.a
-            try {
-                Class<?> tClass = Class.forName("com.xingin.tiny.internal.t", false, cl);
-                Field tRedirectField = findField(tClass, "a");
-                if (tRedirectField != null && cqrClass.isAssignableFrom(tRedirectField.getType())) {
-                    Object tRedirect = Proxy.newProxyInstance(cl, new Class<?>[]{cqrClass}, new InvocationHandler() {
-                        @Override
-                        public Object invoke(Object proxy, Method method, Object[] args) {
-                            String mName = method.getName();
-                            if (args == null || args.length < 2 || !(args[0] instanceof String)) {
-                                return "isSupport".equals(mName) ? Boolean.FALSE : null;
-                            }
-                            String sig = (String) args[0];
-                            Object[] params = (args[1] instanceof Object[]) ? (Object[]) args[1] : new Object[0];
-
-                            if (sig.contains("244002")) {
-                                if ("isSupport".equals(mName)) return Boolean.TRUE;
-                                return "/data/user/0/" + sOrigPkg;
-                            }
-                            if (sig.contains("244007")) {
-                                PackageInfo pi = createSanitizedSelfPackageInfo(0);
-                                if ("isSupport".equals(mName)) return pi != null;
-                                return pi;
-                            }
-                            if (sig.contains("243969")) {
-                                if (params.length >= 1 && params[0] instanceof Integer) {
-                                    int id = ((Integer) params[0]).intValue();
-                                    if (id == 2089174599 || id == 1328331527) {
-                                        Object stubProxy = getOrCreatePmStubProxyWithHookedBinder();
-                                        if ("isSupport".equals(mName)) return stubProxy != null;
-                                        return stubProxy;
-                                    }
-                                }
-                                return "isSupport".equals(mName) ? Boolean.FALSE : null;
-                            }
-                            if (sig.contains("243971")) {
-                                if (params.length >= 1 && params[0] instanceof Integer) {
-                                    int id = ((Integer) params[0]).intValue();
-                                    if (id == -779705295) {
-                                        int flags = (params.length >= 3 && params[2] instanceof Integer)
-                                                ? ((Integer) params[2]).intValue() : 0;
-                                        PackageInfo pi = createSanitizedSelfPackageInfo(flags);
-                                        if ("isSupport".equals(mName)) return pi != null;
-                                        return pi;
-                                    }
-                                }
-                                return "isSupport".equals(mName) ? Boolean.FALSE : null;
-                            }
-                            return "isSupport".equals(mName) ? Boolean.FALSE : null;
-                        }
-                    });
-                    tRedirectField.set(null, tRedirect);
-                }
-            } catch (Throwable ignored) {
-            }
-
-            // 2. 挂载 com.xingin.tiny.internal.u6.i
-            try {
-                Class<?> u6Class = Class.forName("com.xingin.tiny.internal.u6", false, cl);
-                Field u6RedirectField = findField(u6Class, "i");
-                if (u6RedirectField != null && cqrClass.isAssignableFrom(u6RedirectField.getType())) {
-                    Object u6Redirect = Proxy.newProxyInstance(cl, new Class<?>[]{cqrClass}, new InvocationHandler() {
-                        @Override
-                        public Object invoke(Object proxy, Method method, Object[] args) {
-                            String mName = method.getName();
-                            if (args == null || args.length < 2 || !(args[0] instanceof String)) {
-                                return "isSupport".equals(mName) ? Boolean.FALSE : null;
-                            }
-                            String sig = (String) args[0];
-                            if (sig.contains("244149") || sig.contains("244152")) {
-                                Object stubProxy = getOrCreatePmStubProxyWithHookedBinder();
-                                if ("isSupport".equals(mName)) return stubProxy != null;
-                                return stubProxy;
-                            }
-                            return "isSupport".equals(mName) ? Boolean.FALSE : null;
-                        }
-                    });
-                    u6RedirectField.set(null, u6Redirect);
-                }
-                Field jField = findField(u6Class, "j");
-                if (jField != null) {
-                    Object u6Instance = jField.get(null);
-                    if (u6Instance != null) {
-                        Object stubProxy = getOrCreatePmStubProxyWithHookedBinder();
-                        if (stubProxy != null) {
-                            Field aField = findField(u6Class, "a");
-                            if (aField != null) aField.set(u6Instance, stubProxy);
-                            Field dField = findField(u6Class, "d");
-                            if (dField != null) dField.set(u6Instance, stubProxy);
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-
-            // 3. 挂载 com.xingin.u.p.c.a (多开/虚拟沙盒检测)
-            try {
-                Class<?> cClass = Class.forName("com.xingin.u.p.c", false, cl);
-                Field cRedirectField = findField(cClass, "a");
-                if (cRedirectField != null && cqrClass.isAssignableFrom(cRedirectField.getType())) {
-                    Object cRedirect = Proxy.newProxyInstance(cl, new Class<?>[]{cqrClass}, new InvocationHandler() {
-                        @Override
-                        public Object invoke(Object proxy, Method method, Object[] args) {
-                            String mName = method.getName();
-                            if (args != null && args.length >= 1 && args[0] instanceof String) {
-                                String sig = (String) args[0];
-                                if (sig.contains("148870")) {
-                                    if ("isSupport".equals(mName)) return Boolean.TRUE;
-                                    return Boolean.FALSE;
-                                }
-                            }
-                            return "isSupport".equals(mName) ? Boolean.FALSE : null;
-                        }
-                    });
-                    cRedirectField.set(null, cRedirect);
-                }
-            } catch (Throwable ignored) {
-            }
-        } catch (Throwable ignored) {
-        }
     }
 
     private static void patchResolveInfo(ResolveInfo resolveInfo) {
